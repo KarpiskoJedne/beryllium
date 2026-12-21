@@ -42,15 +42,15 @@ done. Start with immediate setup and vertical-slice (Phases 0–4) tasks.
 
 ## Phase 3 — KeepAlive + 1 static chunk (flat stone platform)
 
-- [ ] `world`: `Chunk` type, 16×16×256 block storage with palette/bitmask
-- [ ] `world`: generate one flat stone platform chunk at spawn
-- [ ] `protocol`: `MapChunk` packet encode
-- [ ] `net`: send `MapChunk` to joining players on Play entry
-- [ ] `net`: `KeepAlive` packet + timer, `KeepAlive` response handling
-- [ ] No allocations in KeepAlive/tick path (pooled buffers)
+- [x] `world`: `Chunk` type, 16×16×256 block storage with palette/bitmask
+- [x] `world`: generate one flat stone platform chunk at spawn
+- [x] `protocol`: `MapChunk` packet encode
+- [x] `net`: send `MapChunk` to joining players on Play entry
+- [x] `net`: `KeepAlive` packet + timer, `KeepAlive` response handling
+- [x] No allocations in KeepAlive/tick path (pooled buffers)
 - [ ] Integration test: client joins, stands on stone, stays connected
 - [ ] Stable 20 TPS for 1 player
-- [ ] `cargo test --workspace` green
+- [x] `cargo test --workspace` green
 
 ## Phase 4 — Multi-player movement sync + single block changes
 

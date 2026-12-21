@@ -46,6 +46,9 @@ version = "0.1.0"
 dependencies = [
  "beryllium-core",
  "beryllium-net",
+ "beryllium-protocol",
+ "beryllium-world",
+ "bytes",
  "tokio",
  "tracing",
  "tracing-subscriber",

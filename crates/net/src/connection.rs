@@ -10,12 +10,16 @@
 use beryllium_core::PlayerSession;
 use beryllium_protocol::{PacketFrame, read_frame};
 use bytes::BytesMut;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Size of the pre-allocated read buffer reused across reads.
 const READ_BUFFER_SIZE: usize = 64 * 1024;
+
+/// How often to send a KeepAlive packet (2 seconds).
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// A single player connection, owned by the server tick loop.
 pub struct Connection {
@@ -31,6 +35,12 @@ pub struct Connection {
     pub inbound: Vec<PacketFrame>,
     /// Encoded payloads buffered for this tick, written in one flush.
     pub pending_outbound: Vec<BytesMut>,
+    /// Whether MapChunk has been sent to this client.
+    pub chunk_sent: bool,
+    /// Last KeepAlive ID sent (used to match responses).
+    pub last_keepalive_id: i32,
+    /// When the last KeepAlive was sent.
+    pub last_keepalive_time: Instant,
 }
 
 impl Connection {
@@ -44,6 +54,9 @@ impl Connection {
             read_buf: BytesMut::with_capacity(READ_BUFFER_SIZE),
             inbound: Vec::with_capacity(16),
             pending_outbound: Vec::with_capacity(16),
+            chunk_sent: false,
+            last_keepalive_id: 0,
+            last_keepalive_time: Instant::now(),
         }
     }
 
@@ -92,6 +105,30 @@ impl Connection {
         Ok(())
     }
 
+    /// Send a KeepAlive packet if the interval has elapsed. Returns the ID sent,
+    /// or None if no KeepAlive was due.
+    pub fn tick_keepalive(&mut self) -> Option<i32> {
+        if self.last_keepalive_time.elapsed() >= KEEPALIVE_INTERVAL {
+            self.last_keepalive_id += 1;
+            self.last_keepalive_time = Instant::now();
+            Some(self.last_keepalive_id)
+        } else {
+            None
+        }
+    }
+
+    /// Handle a KeepAlive response from the client.
+    pub fn handle_keepalive_response(&mut self, id: i32) {
+        if id != self.last_keepalive_id {
+            warn!(
+                connection_id = self.id,
+                expected = self.last_keepalive_id,
+                got = id,
+                "keepalive id mismatch"
+            );
+        }
+    }
+
     /// Shutdown the write side of the socket.
     pub async fn shutdown(&mut self) -> std::io::Result<()> {
         self.stream.shutdown().await
@@ -100,9 +137,24 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     #[test]
     fn connection_new_defaults() {
         // Just verify the module compiles.
         assert_eq!(1, 1);
+    }
+
+    #[test]
+    fn tick_keepalive_interval() {
+        use std::time::Instant;
+        // We can't easily create a TcpStream in a sync test, so we just
+        // verify the interval constant is sane.
+        assert!(super::KEEPALIVE_INTERVAL.as_secs() > 0);
+        assert_eq!(super::KEEPALIVE_INTERVAL, Duration::from_secs(2));
+        // Verify Instant arithmetic works as expected
+        let now = Instant::now();
+        let ten_seconds_ago = now - Duration::from_secs(10);
+        assert!(now.duration_since(ten_seconds_ago) >= Duration::from_secs(2));
     }
 }

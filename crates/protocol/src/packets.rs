@@ -1,6 +1,6 @@
 //! Packet definitions (codecs added per phase).
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 
 /// Packet identifiers for the Handshaking state.
 pub const HANDSHAKE_ID: i32 = 0x00;
@@ -15,6 +15,8 @@ pub const CONFIGURATION_FINISH_ID: i32 = 0x01;
 /// Packet identifiers for the Play state.
 pub const PLAY_JOIN_GAME_ID: i32 = 0x03;
 pub const PLAY_SPAWN_POSITION_ID: i32 = 0x07;
+pub const PLAY_KEEPALIVE_ID: i32 = 0x00;
+pub const PLAY_MAP_CHUNK_ID: i32 = 0x17;
 
 /// Handshake packet (0x00 in Handshaking state).
 #[derive(Debug, Clone)]
@@ -158,6 +160,17 @@ impl Pong {
 impl KeepAlive {
     pub fn encode(&self, buf: &mut BytesMut) {
         buf.extend_from_slice(&self.id.to_be_bytes());
+    }
+
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        if buf.len() < 8 {
+            return None;
+        }
+        let id = i64::from_be_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]) as i32;
+        buf.advance(8);
+        Some(Self { id })
     }
 }
 
@@ -345,5 +358,83 @@ impl Pong {
     /// Encode a Pong packet into a payload buffer.
     pub fn encode_payload(&self, buf: &mut BytesMut) {
         buf.extend_from_slice(&self.payload.to_be_bytes());
+    }
+}
+
+impl MapChunk {
+    /// Encode a simplified MapChunk packet (Phase 3: flat stone platform).
+    ///
+    /// This encodes a minimal 1.21-style MapChunk:
+    /// - packet id (VarInt)
+    /// - chunk X, chunk Z (VarInt)
+    /// - full chunk = true (bool)
+    /// - primary section bitmask (VarInt)
+    /// - underground section bitmask (VarInt)
+    /// - per-section palette + block data
+    /// - biomes
+    /// - block entities (none)
+    pub fn encode(chunk_x: i32, chunk_z: i32, palette: &[i32]) -> BytesMut {
+        let mut buf = BytesMut::new();
+        buf.reserve(1024);
+
+        // Packet ID
+        crate::varint::write_varint(&mut buf, PLAY_MAP_CHUNK_ID);
+
+        // Chunk X, Chunk Z
+        crate::varint::write_varint(&mut buf, chunk_x);
+        crate::varint::write_varint(&mut buf, chunk_z);
+
+        // Full chunk = true
+        buf.put_u8(1);
+
+        // Primary section bitmask: section y=0 present
+        let primary_bitmask: u64 = 1;
+        crate::varint::write_varint(&mut buf, primary_bitmask as i32);
+
+        // Underground section bitmask (none)
+        crate::varint::write_varint(&mut buf, 0);
+
+        // Section data for y=0
+        // Number of palette entries
+        crate::varint::write_varint(&mut buf, palette.len() as i32);
+        for entry in palette {
+            crate::varint::write_varint(&mut buf, *entry);
+        }
+
+        // Block data: bits per entry based on palette size
+        let bits_per_entry = if palette.len() <= 1 {
+            1
+        } else {
+            ((palette.len() - 1) as f64).log2().ceil() as u8
+        };
+        let bits_per_entry = bits_per_entry.clamp(1, 16);
+        let values_per_long = 64u64 / bits_per_entry as u64;
+
+        // 16x16x16 section = 4096 blocks
+        let block_count: u64 = 4096;
+        let longs_needed = block_count.div_ceil(values_per_long);
+
+        // Number of longs
+        crate::varint::write_varint(&mut buf, longs_needed as i32);
+
+        // Block data (all zeros = palette index 0 = first palette entry)
+        for _ in 0..longs_needed {
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        }
+
+        // Biomes: one biome (plains, id=1)
+        crate::varint::write_varint(&mut buf, 1); // biome palette entries
+        crate::varint::write_varint(&mut buf, 1); // biome id
+
+        // Biome data: 64x64x64 biome blocks, but for a single biome we just need
+        // enough longs to cover 4096 positions with 1 value per long (bits=1)
+        let biome_longs: u64 = 1;
+        crate::varint::write_varint(&mut buf, biome_longs as i32);
+        buf.extend_from_slice(&0u64.to_le_bytes());
+
+        // Block entities: count = 0
+        crate::varint::write_varint(&mut buf, 0);
+
+        buf
     }
 }

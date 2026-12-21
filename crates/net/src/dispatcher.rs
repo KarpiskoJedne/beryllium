@@ -42,7 +42,7 @@ pub fn dispatch(state: SessionState, frame: &PacketFrame) -> DispatchResult {
         SessionState::Status => dispatch_status(packet_id, payload),
         SessionState::Login => dispatch_login(packet_id, payload),
         SessionState::Configuration => dispatch_configuration(packet_id, payload),
-        SessionState::Play => unimplemented_response(state, "play not implemented yet"),
+        SessionState::Play => dispatch_play(packet_id, payload),
         SessionState::Closed => DispatchResult {
             responses: Vec::new(),
             next_state: SessionState::Closed,
@@ -197,6 +197,29 @@ fn dispatch_configuration(packet_id: i32, mut payload: &[u8]) -> DispatchResult 
 
     DispatchResult {
         responses: vec![framed],
+        next_state: SessionState::Play,
+        disconnect: None,
+        created_session: None,
+    }
+}
+
+fn dispatch_play(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
+    if packet_id != PLAY_KEEPALIVE_ID {
+        return unimplemented_response(SessionState::Play, "unexpected play packet");
+    }
+    let keepalive = match KeepAlive::decode(&mut payload) {
+        Some(k) => k,
+        None => {
+            return unimplemented_response(SessionState::Play, "failed to decode keepalive");
+        }
+    };
+    // KeepAlive response ID is validated on the Connection via
+    // handle_keepalive_response() in the server tick loop. The dispatcher
+    // just acknowledges the packet and returns an empty response.
+    let _ = keepalive.id;
+
+    DispatchResult {
+        responses: Vec::new(),
         next_state: SessionState::Play,
         disconnect: None,
         created_session: None,
