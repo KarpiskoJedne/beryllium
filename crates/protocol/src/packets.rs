@@ -9,6 +9,12 @@ pub const STATUS_REQUEST_ID: i32 = 0x00;
 pub const STATUS_PING_ID: i32 = 0x01;
 /// Packet identifiers for the Login state.
 pub const LOGIN_START_ID: i32 = 0x00;
+pub const LOGIN_SUCCESS_ID: i32 = 0x02;
+/// Packet identifiers for the Configuration state.
+pub const CONFIGURATION_FINISH_ID: i32 = 0x01;
+/// Packet identifiers for the Play state.
+pub const PLAY_JOIN_GAME_ID: i32 = 0x03;
+pub const PLAY_SPAWN_POSITION_ID: i32 = 0x07;
 
 /// Handshake packet (0x00 in Handshaking state).
 #[derive(Debug, Clone)]
@@ -66,6 +72,25 @@ pub struct JoinGame {
     pub entity_id: i32,
     pub gamemode: i32,
     pub dimension: String,
+}
+
+/// Player Spawn Position packet (0x07 in Play).
+#[derive(Debug, Clone)]
+pub struct PlayerSpawnPosition {
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+}
+
+/// Finish Configuration packet (0x01 in Configuration state).
+#[derive(Debug, Clone, Default)]
+pub struct FinishConfiguration;
+
+/// Plugin Message packet (configuration/play).
+#[derive(Debug, Clone)]
+pub struct PluginMessage {
+    pub channel: String,
+    pub data: BytesMut,
 }
 
 /// KeepAlive packet (0x00 in Play).
@@ -130,15 +155,6 @@ impl Pong {
     }
 }
 
-impl LoginSuccess {
-    pub fn encode(&self, buf: &mut BytesMut) {
-        crate::varint::write_varint(buf, self.uuid.len() as i32);
-        buf.extend_from_slice(self.uuid.as_bytes());
-        crate::varint::write_varint(buf, self.username.len() as i32);
-        buf.extend_from_slice(self.username.as_bytes());
-    }
-}
-
 impl KeepAlive {
     pub fn encode(&self, buf: &mut BytesMut) {
         buf.extend_from_slice(&self.id.to_be_bytes());
@@ -151,6 +167,134 @@ impl BlockUpdate {
         buf.extend_from_slice(&self.y.to_be_bytes());
         buf.extend_from_slice(&self.z.to_be_bytes());
         crate::varint::write_varint(buf, self.block_id);
+    }
+}
+
+impl LoginStart {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        crate::varint::write_varint(buf, self.name.len() as i32);
+        buf.extend_from_slice(self.name.as_bytes());
+    }
+
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        let name_len = crate::varint::read_varint_advance(buf)? as usize;
+        if buf.len() < name_len {
+            return None;
+        }
+        let name = std::str::from_utf8(&buf[..name_len]).ok()?.to_string();
+        buf.advance(name_len);
+        Some(Self { name })
+    }
+}
+
+impl LoginSuccess {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        crate::varint::write_varint(buf, self.uuid.len() as i32);
+        buf.extend_from_slice(self.uuid.as_bytes());
+        crate::varint::write_varint(buf, self.username.len() as i32);
+        buf.extend_from_slice(self.username.as_bytes());
+    }
+
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        let uuid_len = crate::varint::read_varint_advance(buf)? as usize;
+        if buf.len() < uuid_len {
+            return None;
+        }
+        let uuid = std::str::from_utf8(&buf[..uuid_len]).ok()?.to_string();
+        buf.advance(uuid_len);
+        let username_len = crate::varint::read_varint_advance(buf)? as usize;
+        if buf.len() < username_len {
+            return None;
+        }
+        let username = std::str::from_utf8(&buf[..username_len]).ok()?.to_string();
+        buf.advance(username_len);
+        Some(Self { uuid, username })
+    }
+}
+
+impl Disconnect {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        // Minecraft uses a JSON chat component for the reason.
+        let reason_json = format!(r#"{{"text":"{}"}}"#, self.reason);
+        crate::varint::write_varint(buf, reason_json.len() as i32);
+        buf.extend_from_slice(reason_json.as_bytes());
+    }
+
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        let len = crate::varint::read_varint_advance(buf)? as usize;
+        if buf.len() < len {
+            return None;
+        }
+        let _reason_json = std::str::from_utf8(&buf[..len]).ok()?;
+        buf.advance(len);
+        // Extract text from simple JSON chat component
+        let reason = _reason_json
+            .strip_prefix(r#"{"text":""#)
+            .and_then(|s| s.strip_suffix("\"}"))
+            .unwrap_or(_reason_json)
+            .to_string();
+        Some(Self { reason })
+    }
+}
+
+impl JoinGame {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        buf.extend_from_slice(&self.entity_id.to_be_bytes());
+        crate::varint::write_varint(buf, self.gamemode);
+        crate::varint::write_varint(buf, self.dimension.len() as i32);
+        buf.extend_from_slice(self.dimension.as_bytes());
+        // Reduced debug info, level type, etc. — simplified for Phase 2
+        crate::varint::write_varint(buf, 0); // reduced debug info
+        crate::varint::write_varint(buf, 1); // max players
+        let view_distance = 10u32;
+        buf.extend_from_slice(&view_distance.to_be_bytes());
+    }
+
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        if buf.len() < 4 {
+            return None;
+        }
+        let entity_id = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        buf.advance(4);
+        let gamemode = crate::varint::read_varint_advance(buf)?;
+        let dim_len = crate::varint::read_varint_advance(buf)? as usize;
+        if buf.len() < dim_len {
+            return None;
+        }
+        let dimension = std::str::from_utf8(&buf[..dim_len]).ok()?.to_string();
+        buf.advance(dim_len);
+        Some(Self {
+            entity_id,
+            gamemode,
+            dimension,
+        })
+    }
+}
+
+impl PlayerSpawnPosition {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        buf.extend_from_slice(&self.x.to_be_bytes());
+        buf.extend_from_slice(&self.y.to_be_bytes());
+        buf.extend_from_slice(&self.z.to_be_bytes());
+    }
+}
+
+impl FinishConfiguration {
+    pub fn encode(&self, _buf: &mut BytesMut) {
+        // Empty payload
+    }
+
+    pub fn decode(_buf: &mut &[u8]) -> Option<Self> {
+        Some(Self)
+    }
+}
+
+impl PluginMessage {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        crate::varint::write_varint(buf, self.channel.len() as i32);
+        buf.extend_from_slice(self.channel.as_bytes());
+        crate::varint::write_varint(buf, self.data.len() as i32);
+        buf.extend_from_slice(&self.data);
     }
 }
 

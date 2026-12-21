@@ -26,6 +26,7 @@ dependencies = [
 name = "beryllium-net"
 version = "0.1.0"
 dependencies = [
+ "beryllium-core",
  "beryllium-protocol",
  "bytes",
  "tokio",

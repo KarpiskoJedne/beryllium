@@ -1,8 +1,10 @@
 //! Beryllium Minecraft server entry point.
 //!
-//! Phase 1: binds a TCP listener, accepts player connections, decodes
-//! VarInt-framed packets, dispatches Handshake/Status/Ping-Pong, and runs
-//! the tick loop that flushes outbound payloads once per connection per tick.
+//! Phase 2: binds a TCP listener, accepts player connections, decodes
+//! VarInt-framed packets, dispatches Handshake/Status/Login/Configuration,
+//! and runs the tick loop that flushes outbound payloads once per connection
+//! per tick. Implements offline-mode login (Login Start → Login Success,
+//! Finish Configuration → Join Game).
 
 use beryllium_core::tick::{MS_PER_TICK, TickRate};
 use beryllium_net::{Connection, TcpListener, dispatch};
@@ -57,7 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut tick_interval = interval(Duration::from_millis(MS_PER_TICK));
     tick_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    info!("Beryllium server initialized (Phase 1).");
+    info!("Beryllium server initialized (Phase 2).");
 
     loop {
         tokio::select! {
@@ -132,6 +134,11 @@ async fn run_tick(connections: &mut HashMap<u64, Connection>) {
         for frame in packets {
             let result = dispatch(conn.session, &frame);
             conn.session = result.next_state;
+
+            // Apply any newly created player session (from login success).
+            if let Some(session) = result.created_session {
+                conn.player_session = Some(session);
+            }
 
             if let Some(reason) = result.disconnect {
                 warn!(connection_id = id, %reason, "disconnecting");

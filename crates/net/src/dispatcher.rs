@@ -5,6 +5,7 @@
 //! All encoding is done into pre-allocated `BytesMut` buffers.
 
 use crate::session::SessionState;
+use beryllium_core::{EntityId, PlayerSession};
 use beryllium_protocol::packets::*;
 use beryllium_protocol::{PacketFrame, varint, write_frame};
 use bytes::BytesMut;
@@ -17,6 +18,8 @@ pub struct DispatchResult {
     pub next_state: SessionState,
     /// Optional disconnect reason; if set, the connection should be closed.
     pub disconnect: Option<String>,
+    /// Player session created during login (if any).
+    pub created_session: Option<PlayerSession>,
 }
 
 /// Dispatch a packet frame based on the current session state.
@@ -29,6 +32,7 @@ pub fn dispatch(state: SessionState, frame: &PacketFrame) -> DispatchResult {
                 responses: Vec::new(),
                 next_state: state,
                 disconnect: Some("failed to read packet id".into()),
+                created_session: None,
             };
         }
     };
@@ -37,14 +41,13 @@ pub fn dispatch(state: SessionState, frame: &PacketFrame) -> DispatchResult {
         SessionState::Handshaking => dispatch_handshaking(packet_id, payload),
         SessionState::Status => dispatch_status(packet_id, payload),
         SessionState::Login => dispatch_login(packet_id, payload),
-        SessionState::Configuration => {
-            unimplemented_response(state, "configuration not implemented yet")
-        }
+        SessionState::Configuration => dispatch_configuration(packet_id, payload),
         SessionState::Play => unimplemented_response(state, "play not implemented yet"),
         SessionState::Closed => DispatchResult {
             responses: Vec::new(),
             next_state: SessionState::Closed,
             disconnect: None,
+            created_session: None,
         },
     }
 }
@@ -67,6 +70,7 @@ fn dispatch_handshaking(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
                 responses: Vec::new(),
                 next_state: SessionState::Status,
                 disconnect: None,
+                created_session: None,
             }
         }
         2 => {
@@ -75,12 +79,14 @@ fn dispatch_handshaking(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
                 responses: Vec::new(),
                 next_state: SessionState::Login,
                 disconnect: None,
+                created_session: None,
             }
         }
         other => DispatchResult {
             responses: Vec::new(),
             next_state: SessionState::Handshaking,
             disconnect: Some(format!("unsupported next state: {}", other)),
+            created_session: None,
         },
     }
 }
@@ -102,6 +108,7 @@ fn dispatch_status(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
                 responses: vec![framed],
                 next_state: SessionState::Status,
                 disconnect: None,
+                created_session: None,
             }
         }
         STATUS_PING_ID => {
@@ -123,18 +130,76 @@ fn dispatch_status(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
                 responses: vec![framed],
                 next_state: SessionState::Status,
                 disconnect: None,
+                created_session: None,
             }
         }
         _ => unimplemented_response(SessionState::Status, "unexpected status packet"),
     }
 }
 
-fn dispatch_login(_packet_id: i32, _payload: &[u8]) -> DispatchResult {
-    // Phase 2: offline-mode login.
+fn dispatch_login(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
+    if packet_id != LOGIN_START_ID {
+        return unimplemented_response(SessionState::Login, "unexpected login packet");
+    }
+    let login_start = match LoginStart::decode(&mut payload) {
+        Some(ls) => ls,
+        None => {
+            return unimplemented_response(SessionState::Login, "failed to decode login start");
+        }
+    };
+
+    // Offline mode: generate a UUID based on the username (not a real UUID, just deterministic).
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    login_start.name.hash(&mut hasher);
+    let uuid = format!("{:032x}", hasher.finish());
+
+    let username = login_start.name.clone();
+    let login_success = LoginSuccess {
+        uuid: uuid.clone(),
+        username: username.clone(),
+    };
+    let mut buf = BytesMut::new();
+    buf.reserve(64);
+    varint::write_varint(&mut buf, LOGIN_SUCCESS_ID);
+    login_success.encode(&mut buf);
+    let framed = frame_payload(buf);
+
     DispatchResult {
-        responses: Vec::new(),
-        next_state: SessionState::Login,
+        responses: vec![framed],
+        next_state: SessionState::Configuration,
         disconnect: None,
+        created_session: Some(PlayerSession::new(EntityId::new(1), uuid, username)),
+    }
+}
+
+fn dispatch_configuration(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
+    if packet_id != CONFIGURATION_FINISH_ID {
+        return unimplemented_response(
+            SessionState::Configuration,
+            "unexpected configuration packet",
+        );
+    }
+    let _ = FinishConfiguration::decode(&mut payload);
+
+    // Send Join Game packet to transition client to Play.
+    let join_game = JoinGame {
+        entity_id: 1,
+        gamemode: 0, // survival
+        dimension: "minecraft:overworld".to_string(),
+    };
+    let mut buf = BytesMut::new();
+    buf.reserve(64);
+    varint::write_varint(&mut buf, PLAY_JOIN_GAME_ID);
+    join_game.encode(&mut buf);
+    let framed = frame_payload(buf);
+
+    DispatchResult {
+        responses: vec![framed],
+        next_state: SessionState::Play,
+        disconnect: None,
+        created_session: None,
     }
 }
 
@@ -143,6 +208,7 @@ fn unimplemented_response(state: SessionState, reason: &str) -> DispatchResult {
         responses: Vec::new(),
         next_state: state,
         disconnect: Some(format!("unimplemented: {}", reason)),
+        created_session: None,
     }
 }
 
@@ -208,5 +274,38 @@ mod tests {
             body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
         ]);
         assert_eq!(pong_payload, 12345);
+    }
+
+    #[test]
+    fn login_start_transitions_to_configuration() {
+        let mut payload = BytesMut::new();
+        varint::write_varint(&mut payload, LOGIN_START_ID);
+        varint::write_varint(&mut payload, 6); // name length
+        payload.extend_from_slice(b"Tester");
+        let frame = PacketFrame::new(payload);
+
+        let result = dispatch(SessionState::Login, &frame);
+        assert_eq!(result.next_state, SessionState::Configuration);
+        assert!(result.disconnect.is_none());
+        assert_eq!(result.responses.len(), 1);
+        assert!(result.created_session.is_some());
+        let session = result.created_session.unwrap();
+        assert_eq!(session.username, "Tester");
+        assert_eq!(session.entity_id.value(), 1);
+    }
+
+    #[test]
+    fn finish_configuration_transitions_to_play() {
+        let mut payload = BytesMut::new();
+        varint::write_varint(&mut payload, CONFIGURATION_FINISH_ID);
+        let frame = PacketFrame::new(payload);
+
+        let result = dispatch(SessionState::Configuration, &frame);
+        assert_eq!(result.next_state, SessionState::Play);
+        assert!(result.disconnect.is_none());
+        assert_eq!(result.responses.len(), 1);
+        // Response should be a Join Game frame.
+        let resp = &result.responses[0];
+        assert!(!resp.is_empty());
     }
 }

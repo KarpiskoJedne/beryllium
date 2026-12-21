@@ -7,6 +7,7 @@
 //! happens on the tick loop (no background task), keeping the model simple
 //! and allocation-free on the hot path.
 
+use beryllium_core::PlayerSession;
 use beryllium_protocol::{PacketFrame, read_frame};
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,6 +21,8 @@ const READ_BUFFER_SIZE: usize = 64 * 1024;
 pub struct Connection {
     pub id: u64,
     pub session: super::session::SessionState,
+    /// Player game session (populated once login completes).
+    pub player_session: Option<PlayerSession>,
     /// Underlying TCP stream, owned by this connection.
     pub stream: TcpStream,
     /// Pre-allocated read buffer (reused across reads to avoid allocation).
@@ -36,6 +39,7 @@ impl Connection {
         Self {
             id,
             session: super::session::SessionState::Handshaking,
+            player_session: None,
             stream,
             read_buf: BytesMut::with_capacity(READ_BUFFER_SIZE),
             inbound: Vec::with_capacity(16),

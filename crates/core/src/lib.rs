@@ -6,10 +6,12 @@
 pub mod ids;
 pub mod math;
 pub mod profiler;
+pub mod session;
 pub mod tick;
 
 pub use ids::EntityId;
 pub use math::BlockPos;
+pub use session::PlayerSession;
 pub use tick::TickRate;
 
 #[cfg(test)]
