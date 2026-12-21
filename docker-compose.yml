@@ -1,0 +1,48 @@
+# Beryllium Minecraft Server — Docker Compose
+#
+# Usage:
+#   docker compose up -d
+#   docker compose logs -f
+#
+# Persist world data by mounting a volume or bind-mounting ./world:/beryllium/world.
+# Customize configuration by bind-mounting ./config:/beryllium/config.
+
+services:
+  beryllium:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: karpiskojedne/beryllium:latest
+    container_name: beryllium
+    restart: unless-stopped
+    ports:
+      - "25565:25565/tcp"
+    volumes:
+      # World data (persisted across container restarts)
+      - beryllium_world:/beryllium/world
+      # Optional: bind-mount a local config directory
+      # - ./config:/beryllium/config:ro
+    environment:
+      - RUST_LOG=info
+      - BERYLLIUM_BIND_ADDRESS=0.0.0.0
+      - BERYLLIUM_PORT=25565
+      - BERYLLIUM_MAX_PLAYERS=1500
+      - BERYLLIUM_VIEW_DISTANCE=10
+      - BERYLLIUM_ONLINE_MODE=false
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/beryllium", "--version"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "3.0"
+          memory: 8G
+        reservations:
+          cpus: "1.0"
+          memory: 2G
+
+volumes:
+  beryllium_world:

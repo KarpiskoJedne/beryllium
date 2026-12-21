@@ -23,13 +23,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "beryllium-loadtest"
-version = "0.1.0"
-dependencies = [
- "tokio",
-]
-
-[[package]]
 name = "beryllium-net"
 version = "0.1.0"
 dependencies = [

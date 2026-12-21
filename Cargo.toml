@@ -1,12 +1,5 @@
 [workspace]
 resolver = "3"
-name = "beryllium"
-version = "0.1.0"
-description = "High-performance native Minecraft server engine in Rust"
-repository = "https://github.com/KarpiskoJedne/beryllium"
-license = "MIT"
-edition = "2024"
-
 members = [
     "crates/core",
     "crates/protocol",
@@ -15,11 +8,11 @@ members = [
     "crates/storage",
     "crates/entity",
     "crates/server",
-    "tools/loadtest",
 ]
 
 exclude = [
-    # intentionally empty
+    # Python tools (not Rust crates)
+    "tools",
 ]
 
 [workspace.dependencies]

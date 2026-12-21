@@ -12,7 +12,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
+  build-test:
+    name: build & test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,18 +40,73 @@ jobs:
       - name: cargo test --workspace --release
         run: cargo test --workspace --release
 
-      - name: Create release (tag push)
-        if: startsWith(github.ref, 'refs/tags/')
+  release:
+    name: create release
+    needs: build-test
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry/target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
+      - name: cargo build --release --workspace
+        run: cargo build --release --workspace
+
+      - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
           generate_release_notes: true
           files: |
             target/release/beryllium
-            target/release/beryllium-loadtest
 
-      - name: Nightly artifact (schedule only)
-        if: github.event_name == 'schedule'
+  nightly:
+    name: nightly build
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry/target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-nightly-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-nightly-
+
+      - name: cargo build --release --workspace
+        run: cargo build --release --workspace
+
+      - name: cargo test --workspace --release
+        run: cargo test --workspace --release
+
+      - name: Report nightly build
         run: |
           echo "Nightly build completed at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           ls -lh target/release/beryllium 2>/dev/null || true
