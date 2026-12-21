@@ -1,0 +1,2 @@
+# Clippy lint configuration for beryllium
+# Deny warnings enforced at CI via `cargo clippy --workspace --all-targets -- -D warnings`

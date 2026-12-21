@@ -1,0 +1,10 @@
+[package]
+name = "beryllium-world"
+version = "0.1.0"
+edition = "2024"
+description = "chunks (16x16x16), palettes, collision bitmasks, regions/shards (zero dependency on protocol!)"
+
+[dependencies]
+beryllium-core = { path = "../core" }
+
+[dev-dependencies]

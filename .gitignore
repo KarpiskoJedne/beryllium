@@ -1,0 +1,12 @@
+/target
+**/*.rs.bak
+Cargo.lock
+*.jar
+.env
+.idea/
+.vscode/
+**/target/
+*.swp
+*.swo
+~*
+.opencode/

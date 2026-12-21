@@ -1,0 +1,20 @@
+//! chunks (16x16x16), palettes, collision bitmasks, regions/shards
+//! (zero dependency on `protocol`!)
+
+#![warn(rust_2018_idioms)]
+
+pub mod chunk;
+pub mod palette;
+pub mod region;
+
+pub use chunk::Chunk;
+pub use palette::Palette;
+pub use region::RegionId;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn world_compiles() {
+        assert_eq!(1 + 1, 2);
+    }
+}

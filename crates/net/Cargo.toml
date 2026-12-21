@@ -1,0 +1,12 @@
+[package]
+name = "beryllium-net"
+version = "0.1.0"
+edition = "2024"
+description = "async I/O (tokio / epoll / io_uring), packet batching, session management"
+
+[dependencies]
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+bytes = { workspace = true }
+
+[dev-dependencies]

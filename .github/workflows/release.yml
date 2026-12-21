@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  schedule:
+    # Nightly build at 02:00 UTC
+    - cron: "0 2 * * *"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry/target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
+      - name: cargo build --release --workspace
+        run: cargo build --release --workspace
+
+      - name: cargo test --workspace --release
+        run: cargo test --workspace --release
+
+      - name: Create release (tag push)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            target/release/beryllium
+            target/release/beryllium-loadtest
+
+      - name: Nightly artifact (schedule only)
+        if: github.event_name == 'schedule'
+        run: |
+          echo "Nightly build completed at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ls -lh target/release/beryllium 2>/dev/null || true

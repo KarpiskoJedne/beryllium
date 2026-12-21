@@ -1,0 +1,9 @@
+[package]
+name = "beryllium-core"
+version = "0.1.0"
+edition = "2024"
+description = "Shared types, IDs, allocators, profiler, math (zero dependencies on higher layers)"
+
+[dependencies]
+
+[dev-dependencies]

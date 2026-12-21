@@ -1,0 +1,21 @@
+//! Shared types, IDs, allocators, profiler, math.
+//! Zero dependencies on higher layers.
+
+#![warn(rust_2018_idioms)]
+
+pub mod ids;
+pub mod math;
+pub mod profiler;
+pub mod tick;
+
+pub use ids::EntityId;
+pub use math::BlockPos;
+pub use tick::TickRate;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn core_compiles() {
+        assert_eq!(1 + 1, 2);
+    }
+}

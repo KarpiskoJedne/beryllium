@@ -1,0 +1,18 @@
+//! async I/O (tokio / epoll / io_uring), packet batching, session management.
+
+#![warn(rust_2018_idioms)]
+
+pub mod batch;
+pub mod listener;
+pub mod session;
+
+pub use listener::TcpListener;
+pub use session::{Session, SessionState};
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn net_compiles() {
+        assert_eq!(1 + 1, 2);
+    }
+}
