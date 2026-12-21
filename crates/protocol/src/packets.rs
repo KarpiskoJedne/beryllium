@@ -1,6 +1,14 @@
 //! Packet definitions (codecs added per phase).
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
+
+/// Packet identifiers for the Handshaking state.
+pub const HANDSHAKE_ID: i32 = 0x00;
+/// Packet identifiers for the Status state.
+pub const STATUS_REQUEST_ID: i32 = 0x00;
+pub const STATUS_PING_ID: i32 = 0x01;
+/// Packet identifiers for the Login state.
+pub const LOGIN_START_ID: i32 = 0x00;
 
 /// Handshake packet (0x00 in Handshaking state).
 #[derive(Debug, Clone)]
@@ -143,5 +151,55 @@ impl BlockUpdate {
         buf.extend_from_slice(&self.y.to_be_bytes());
         buf.extend_from_slice(&self.z.to_be_bytes());
         crate::varint::write_varint(buf, self.block_id);
+    }
+}
+
+/// Decode helpers for Phase 1 (Handshake + Status).
+impl Handshake {
+    /// Decode a Handshake packet from a payload buffer.
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        let protocol_version = crate::varint::read_varint_advance(buf)?;
+        let addr_len = crate::varint::read_varint_advance(buf)? as usize;
+        if buf.len() < addr_len + 2 {
+            return None;
+        }
+        let server_address = std::str::from_utf8(&buf[..addr_len]).ok()?.to_string();
+        buf.advance(addr_len);
+        let server_port = u16::from_be_bytes([buf[0], buf[1]]);
+        buf.advance(2);
+        let next_state = crate::varint::read_varint_advance(buf)?;
+        Some(Self {
+            protocol_version,
+            server_address,
+            server_port,
+            next_state,
+        })
+    }
+}
+
+impl StatusRequest {
+    pub fn decode(_buf: &mut &[u8]) -> Option<Self> {
+        Some(Self)
+    }
+}
+
+impl Ping {
+    /// Decode a Ping packet from a payload buffer (8-byte big-endian payload).
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        if buf.len() < 8 {
+            return None;
+        }
+        let payload = i64::from_be_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]);
+        buf.advance(8);
+        Some(Self { payload })
+    }
+}
+
+impl Pong {
+    /// Encode a Pong packet into a payload buffer.
+    pub fn encode_payload(&self, buf: &mut BytesMut) {
+        buf.extend_from_slice(&self.payload.to_be_bytes());
     }
 }

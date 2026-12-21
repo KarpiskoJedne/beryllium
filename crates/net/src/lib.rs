@@ -3,9 +3,13 @@
 #![warn(rust_2018_idioms)]
 
 pub mod batch;
+pub mod connection;
+pub mod dispatcher;
 pub mod listener;
 pub mod session;
 
+pub use connection::Connection;
+pub use dispatcher::{DispatchResult, dispatch};
 pub use listener::TcpListener;
 pub use session::{Session, SessionState};
 

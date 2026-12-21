@@ -5,6 +5,7 @@ edition = "2024"
 description = "async I/O (tokio / epoll / io_uring), packet batching, session management"
 
 [dependencies]
+beryllium-protocol = { path = "../protocol" }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 bytes = { workspace = true }

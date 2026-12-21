@@ -28,6 +28,13 @@ pub fn read_varint(buf: &[u8]) -> Option<(i32, usize)> {
     None
 }
 
+/// Read a VarInt from `buf` and advance `buf` past the consumed bytes.
+pub fn read_varint_advance(buf: &mut &[u8]) -> Option<i32> {
+    let (value, consumed) = read_varint(buf)?;
+    *buf = &buf[consumed..];
+    Some(value)
+}
+
 /// Return the encoded length of a VarInt.
 pub fn varint_len(value: i32) -> usize {
     let mut len = 1;
