@@ -3,6 +3,7 @@
 
 #![warn(rust_2018_idioms)]
 
+pub mod ecs;
 pub mod ids;
 pub mod math;
 pub mod profiler;
@@ -11,6 +12,7 @@ pub mod region;
 pub mod session;
 pub mod tick;
 
+pub use ecs::{Component, Query, Schedule, System, World};
 pub use ids::EntityId;
 pub use math::BlockPos;
 pub use profiler::{CountingAllocator, ProfileSummary, Profiler, TickSnapshot};

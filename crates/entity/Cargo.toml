@@ -3,6 +3,7 @@ name = "beryllium-entity"
 version = "0.1.0"
 edition = "2024"
 description = "entities, players, collisions, simplified AI and pathfinding"
+license = "AGPL-3.0"
 
 [dependencies]
 beryllium-core = { path = "../core" }

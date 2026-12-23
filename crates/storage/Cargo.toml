@@ -3,6 +3,7 @@ name = "beryllium-storage"
 version = "0.1.0"
 edition = "2024"
 description = "custom binary world storage format (LZ4/Zstd, CoW/WAL, background I/O)"
+license = "AGPL-3.0"
 
 [dependencies]
 beryllium-core = { path = "../core" }

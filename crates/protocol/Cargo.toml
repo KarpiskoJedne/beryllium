@@ -3,6 +3,7 @@ name = "beryllium-protocol"
 version = "0.1.0"
 edition = "2024"
 description = "Packet serialization/deserialization, VarInt, compression, encryption, version translation"
+license = "AGPL-3.0"
 
 [dependencies]
 bytes = { workspace = true }
