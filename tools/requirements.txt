@@ -1,2 +1,2 @@
 # Optional terminal UI for tools/loadtest/loadtest.py
-rich>=13.7.0
+rich>=15.0.0
