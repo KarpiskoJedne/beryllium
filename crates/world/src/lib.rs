@@ -4,13 +4,15 @@
 #![warn(rust_2018_idioms)]
 
 pub mod chunk;
+pub mod chunk_pos;
 pub mod palette;
 pub mod region;
 
 pub use beryllium_core::Region;
 pub use chunk::Chunk;
+pub use chunk_pos::{ChunkPos, LruStamp};
 pub use palette::Palette;
-pub use region::{RegionId, RegionWorld};
+pub use region::RegionWorld;
 
 #[cfg(test)]
 mod tests {

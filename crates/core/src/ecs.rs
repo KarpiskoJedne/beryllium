@@ -1,7 +1,7 @@
 //! Entity-Component-System (ECS) foundation for the simulation.
 //!
 //! This is a table-based ECS: each component type has its own column
-//! (`Vec<Option<Box<dyn Any>>>`), indexed by entity slot. Entities are
+//! (`Vec<Option<Box<dyn Any + Send>>>`), indexed by entity slot. Entities are
 //! `EntityId`s mapped to slots. Systems run over eager queries that collect
 //! matching `(entity, component)` pairs, avoiding borrow-checker conflicts
 //! between component columns.
@@ -30,7 +30,7 @@ type Slot = usize;
 ///
 /// `None` means the entity at that slot does not have this component.
 struct Column {
-    data: Vec<Option<Box<dyn Any>>>,
+    data: Vec<Option<Box<dyn Any + Send>>>,
 }
 
 impl Column {
@@ -65,7 +65,7 @@ impl Column {
 
     fn remove<T: Component>(&mut self, slot: Slot) -> Option<T> {
         let val = self.data.get_mut(slot)?.take()?;
-        let boxed: Box<dyn Any> = val;
+        let boxed: Box<dyn Any + Send> = val;
         boxed.downcast::<T>().ok().map(|boxed| *boxed)
     }
 }

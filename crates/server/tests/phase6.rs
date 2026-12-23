@@ -105,6 +105,20 @@ fn world_persists_across_storage_restart() {
         RegionCluster::spawn_with_storage([region], fast_region_config(), storage.handle());
     wait_ticks(&cluster, region, 2, Duration::from_secs(2));
 
+    // Lazy boot: load the flat spawn chunk before making block changes.
+    cluster
+        .send(
+            region,
+            RegionMessage::LoadFlatChunk {
+                chunk_x: 0,
+                chunk_z: 0,
+                y: 64,
+                block_id: 1,
+            },
+        )
+        .unwrap();
+    wait_ticks(&cluster, region, 4, Duration::from_secs(2));
+
     // Modify the spawn chunk through the region owner thread.
     cluster
         .send(
@@ -157,6 +171,20 @@ fn world_persists_across_storage_restart() {
     assert_eq!(reopened.stats().wal_replays(), 0);
     let cluster =
         RegionCluster::spawn_with_storage([region], fast_region_config(), reopened.handle());
+    wait_ticks(&cluster, region, 2, Duration::from_secs(2));
+    // Lazy boot: load the flat spawn chunk before querying persisted blocks.
+    cluster
+        .send(
+            region,
+            RegionMessage::LoadFlatChunk {
+                chunk_x: 0,
+                chunk_z: 0,
+                y: 64,
+                block_id: 1,
+            },
+        )
+        .unwrap();
+    wait_ticks(&cluster, region, 4, Duration::from_secs(2));
     cluster
         .send(region, RegionMessage::QueryBlock { x: 5, y: 64, z: 5 })
         .unwrap();
@@ -269,6 +297,20 @@ fn saving_chunks_does_not_stall_region_ticks() {
         RegionCluster::spawn_with_storage([region], fast_region_config(), storage.handle());
     let handle = cluster.handle(region).expect("region handle");
     wait_ticks(&cluster, region, 2, Duration::from_secs(2));
+
+    // Lazy boot: load the spawn chunk so SaveChunk has something to snapshot.
+    cluster
+        .send(
+            region,
+            RegionMessage::LoadFlatChunk {
+                chunk_x: 0,
+                chunk_z: 0,
+                y: 64,
+                block_id: 1,
+            },
+        )
+        .unwrap();
+    wait_ticks(&cluster, region, 4, Duration::from_secs(2));
 
     let ticks_before = handle.metrics().ticks();
     let start = Instant::now();

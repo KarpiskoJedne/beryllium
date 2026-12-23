@@ -19,6 +19,7 @@ use beryllium_entity::{
 use beryllium_protocol::packets::BlockChange;
 use beryllium_storage::{LoadedChunk, StorageError, StorageHandle};
 use beryllium_world::chunk::{CHUNK_DEPTH, CHUNK_WIDTH};
+use beryllium_world::chunk_pos::{ChunkPos, DirtyChunk};
 use beryllium_world::{Chunk, RegionWorld};
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -677,8 +678,6 @@ struct RegionShard {
     tick_dt: f64,
     tick: u64,
     /// Dirty chunk slots; at most one snapshot is queued per tick.
-    dirty_chunks: [bool; REGION_CHUNK_SLOTS],
-    dirty_cursor: usize,
     /// Save-all requests waiting for dirty snapshots to drain under queue
     /// backpressure.
     pending_flush_requests: u64,
@@ -716,28 +715,20 @@ impl RegionShard {
         storage: Option<StorageHandle>,
     ) -> Self {
         let mut world = RegionWorld::new(region);
-        let mut dirty_chunks = [false; REGION_CHUNK_SLOTS];
-        if region == SPAWN_REGION {
-            let loaded = match initial_chunk {
-                Some(chunk) => {
-                    if world.insert_chunk(chunk) {
-                        true
-                    } else {
-                        warn!(
-                            region = %region,
-                            "stored spawn chunk did not belong to spawn region; regenerating"
-                        );
-                        false
-                    }
-                }
-                None => false,
-            };
-            if !loaded && world.load_flat_chunk(0, 0, 64, 1) {
-                // Newly generated spawn chunk is persisted by the dirty-save
-                // pass on the next region tick.
-                dirty_chunks[0] = true;
+        if region == SPAWN_REGION
+            && let Some(chunk) = initial_chunk
+        {
+            if world.insert_chunk(chunk) {
+                world.mark_dirty(0, 0);
+            } else {
+                warn!(
+                    region = %region,
+                    "stored spawn chunk did not belong to spawn region; regenerating"
+                );
             }
         }
+        // Lazy boot: the flat spawn chunk is generated on first player
+        // join (in the PlayerEntered handler), not at startup.
         let entities = EntitySoA::with_capacity(config.entity_capacity);
         let pool = EntityPool::with_capacity_and_next_id(config.entity_capacity, entity_id_base);
         let spread_ticks = config.spread_ticks.max(1);
@@ -763,8 +754,6 @@ impl RegionShard {
             spread_ticks,
             tick_dt,
             tick: 0,
-            dirty_chunks,
-            dirty_cursor: 0,
             pending_flush_requests: 0,
             storage,
             profiler,
@@ -938,8 +927,7 @@ impl RegionShard {
     /// Persist (if dirty) and remove one resident chunk. Returns `false` when
     /// background save backpressure defers eviction to a later tick.
     fn evict_chunk(&mut self, chunk_x: i32, chunk_z: i32) -> bool {
-        let slot = self.chunk_slot_index(chunk_x, chunk_z);
-        let was_dirty = slot.is_some_and(|index| self.dirty_chunks[index]);
+        let was_dirty = self.world.is_dirty(chunk_x, chunk_z);
         if was_dirty {
             match self.queue_chunk_save(chunk_x, chunk_z) {
                 Ok(()) => {}
@@ -956,9 +944,6 @@ impl RegionShard {
             }
         }
         if self.world.remove_chunk(chunk_x, chunk_z).is_some() {
-            if let Some(index) = slot {
-                self.dirty_chunks[index] = false;
-            }
             self.metrics.record_chunk_evicted();
             debug!(
                 region = %self.region,
@@ -983,9 +968,7 @@ impl RegionShard {
                 block_id,
             } => {
                 if self.world.load_flat_chunk(chunk_x, chunk_z, y, block_id) {
-                    if let Some(slot) = self.chunk_slot_index(chunk_x, chunk_z) {
-                        self.dirty_chunks[slot] = true;
-                    }
+                    self.world.mark_dirty(chunk_x, chunk_z);
                 } else {
                     debug!(
                         region = %self.region,
@@ -1004,11 +987,6 @@ impl RegionShard {
                     .world
                     .apply_block_change(change.x, change.y, change.z, change.block_id)
                 {
-                    let chunk_x = change.x.div_euclid(CHUNK_WIDTH);
-                    let chunk_z = change.z.div_euclid(CHUNK_DEPTH);
-                    if let Some(slot) = self.chunk_slot_index(chunk_x, chunk_z) {
-                        self.dirty_chunks[slot] = true;
-                    }
                     let center = BlockPos::new(change.x, change.y, change.z);
                     if self
                         .outbox
@@ -1027,6 +1005,11 @@ impl RegionShard {
                 entity_id,
                 position,
             } => {
+                // Lazy boot: load the flat spawn chunk on first player join.
+                if self.region == SPAWN_REGION && self.world.loaded_chunks() == 0 {
+                    self.world.load_flat_chunk(0, 0, 64, 1);
+                    self.world.mark_dirty(0, 0);
+                }
                 if let Some(slot) = self.entities.slot_of(entity_id) {
                     self.entities.set_position(slot, position);
                 } else if self
@@ -1198,7 +1181,7 @@ impl RegionShard {
                             let pending_z =
                                 origin_z + (pending_slot / REGION_SIZE_CHUNKS as usize) as i32;
                             if self.world.chunk(pending_x, pending_z).is_some() {
-                                self.dirty_chunks[pending_slot] = true;
+                                self.world.mark_dirty(pending_x, pending_z);
                             }
                         }
                         break;
@@ -1236,26 +1219,23 @@ impl RegionShard {
             RegionMessage::InsertChunk { chunk } => {
                 let chunk_x = chunk.chunk_x;
                 let chunk_z = chunk.chunk_z;
-                if let Some(slot) = self.chunk_slot_index(chunk_x, chunk_z) {
-                    if self.world.chunk(chunk_x, chunk_z).is_some() {
-                        // Never let a delayed background load clobber a chunk
-                        // that is already resident (and possibly modified).
-                        debug!(
-                            region = %self.region,
-                            chunk_x,
-                            chunk_z,
-                            "loaded chunk arrived for resident slot; keeping current chunk"
-                        );
-                    } else if self.world.insert_chunk(chunk) {
-                        self.dirty_chunks[slot] = false;
-                        debug!(
-                            region = %self.region,
-                            chunk_x,
-                            chunk_z,
-                            loaded_chunks = self.world.loaded_chunks(),
-                            "loaded chunk inserted from storage"
-                        );
-                    }
+                if self.world.chunk(chunk_x, chunk_z).is_some() {
+                    // Never let a delayed background load clobber a chunk
+                    // that is already resident (and possibly modified).
+                    debug!(
+                        region = %self.region,
+                        chunk_x,
+                        chunk_z,
+                        "loaded chunk arrived for resident slot; keeping current chunk"
+                    );
+                } else if self.world.insert_chunk(chunk) {
+                    debug!(
+                        region = %self.region,
+                        chunk_x,
+                        chunk_z,
+                        loaded_chunks = self.world.loaded_chunks(),
+                        "loaded chunk inserted from storage"
+                    );
                 } else {
                     warn!(
                         region = %self.region,
@@ -1268,6 +1248,7 @@ impl RegionShard {
         }
     }
 
+    #[allow(dead_code)]
     fn chunk_slot_index(&self, chunk_x: i32, chunk_z: i32) -> Option<usize> {
         if !self.region.contains_chunk(chunk_x, chunk_z) {
             return None;
@@ -1281,7 +1262,7 @@ impl RegionShard {
     /// Complete deferred save-all requests once every dirty snapshot has been
     /// enqueued (or dropped after a non-recoverable enqueue error).
     fn record_flush_progress(&mut self) {
-        if self.pending_flush_requests == 0 || self.dirty_chunks.iter().any(|&dirty| dirty) {
+        if self.pending_flush_requests == 0 || !self.world.dirty_chunk_entities().is_empty() {
             return;
         }
         let completed = self.pending_flush_requests;
@@ -1300,16 +1281,12 @@ impl RegionShard {
             return Ok(());
         };
         let Some(chunk) = self.world.chunk(chunk_x, chunk_z).cloned() else {
-            if let Some(slot) = self.chunk_slot_index(chunk_x, chunk_z) {
-                self.dirty_chunks[slot] = false;
-            }
+            self.world.clear_dirty(chunk_x, chunk_z);
             return Ok(());
         };
         let result = storage.save_chunk(chunk);
         if result.is_ok() {
-            if let Some(slot) = self.chunk_slot_index(chunk_x, chunk_z) {
-                self.dirty_chunks[slot] = false;
-            }
+            self.world.clear_dirty(chunk_x, chunk_z);
             self.metrics.chunks_queued.fetch_add(1, Ordering::Relaxed);
             let _ = self
                 .outbox
@@ -1318,41 +1295,45 @@ impl RegionShard {
         result.map(|_| ())
     }
 
-    /// Queue at most one dirty chunk per tick, round-robin across slots.
+    /// Queue at most one dirty chunk per tick for background save.
+    ///
+    /// Picks the first dirty chunk found via the ECS `DirtyChunk` component,
+    /// snapshots it, and clears the dirty flag on success.
     fn flush_one_dirty_chunk(&mut self) {
-        if self.storage.is_none() || !self.dirty_chunks.iter().any(|&dirty| dirty) {
+        if self.storage.is_none() {
             return;
         }
-        let (origin_x, origin_z) = self.region.chunk_origin();
-        for offset in 0..REGION_CHUNK_SLOTS {
-            let slot = (self.dirty_cursor + offset) % REGION_CHUNK_SLOTS;
-            if !self.dirty_chunks[slot] {
-                continue;
+        let dirty_entities = self.world.dirty_chunk_entities();
+        if dirty_entities.is_empty() {
+            return;
+        }
+        // Process the first dirty chunk.
+        let entity = dirty_entities[0];
+        let (chunk_x, chunk_z) = match self.world.get_component::<ChunkPos>(entity) {
+            Some(pos) => (pos.x, pos.z),
+            None => {
+                // ChunkPos missing (shouldn't happen); clear the stale dirty flag.
+                let _ = self.world.remove_component::<DirtyChunk>(entity);
+                return;
             }
-            let local_x = (slot % REGION_SIZE_CHUNKS as usize) as i32;
-            let local_z = (slot / REGION_SIZE_CHUNKS as usize) as i32;
-            let chunk_x = origin_x + local_x;
-            let chunk_z = origin_z + local_z;
-            match self.queue_chunk_save(chunk_x, chunk_z) {
-                Ok(()) => {
-                    self.dirty_cursor = (slot + 1) % REGION_CHUNK_SLOTS;
-                }
-                Err(StorageError::QueueFull) => {
-                    self.dirty_cursor = slot;
-                }
-                Err(error) => {
-                    warn!(
-                        region = %self.region,
-                        chunk_x,
-                        chunk_z,
-                        %error,
-                        "background save enqueue failed; clearing dirty flag"
-                    );
-                    self.dirty_chunks[slot] = false;
-                    self.dirty_cursor = (slot + 1) % REGION_CHUNK_SLOTS;
-                }
+        };
+        match self.queue_chunk_save(chunk_x, chunk_z) {
+            Ok(()) => {
+                // queue_chunk_save clears the dirty flag on success.
             }
-            break;
+            Err(StorageError::QueueFull) => {
+                // Backpressure: try again next tick.
+            }
+            Err(error) => {
+                warn!(
+                    region = %self.region,
+                    %chunk_x,
+                    %chunk_z,
+                    %error,
+                    "background save enqueue failed; clearing dirty flag"
+                );
+                let _ = self.world.remove_component::<DirtyChunk>(entity);
+            }
         }
     }
 
