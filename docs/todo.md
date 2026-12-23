@@ -5,40 +5,42 @@ done. Start with immediate setup and vertical-slice (Phases 0–4) tasks.
 
 ## Phase 0 — Repo foundation & toolchain
 
-- [ ] Initialize Cargo workspace (`Cargo.toml` at root, `workspace` members)
-- [ ] Create crates: `core`, `protocol`, `net`, `world`, `storage`, `entity`, `server`
-- [ ] Enforce crate dependency direction
+- [x] Initialize Cargo workspace (`Cargo.toml` at root, `workspace` members)
+- [x] Create crates: `core`, `protocol`, `net`, `world`, `storage`, `entity`, `server`
+- [x] Enforce crate dependency direction
       (`core → protocol → net → world → storage → entity → server`)
-- [ ] Add `.gitignore`, `rustfmt.toml`, clippy config (deny warnings)
-- [ ] Add verification script:
+- [x] Add `.gitignore`, `rustfmt.toml`, clippy config (deny warnings)
+- [x] Add verification script:
       `cargo check --workspace && cargo clippy --workspace --all-targets && cargo test --workspace`
-- [ ] Add basic `tracing`/`log` setup in `core`
-- [ ] Add GitHub Actions CI (build, test, clippy, nightly release)
-- [ ] `cargo test --workspace` green; clippy clean; CI passes on push/PR
+      (`make verify` / `.github/workflows/ci.yml`)
+- [x] Add basic `tracing`/`log` setup in `core` / server
+- [x] Add GitHub Actions CI (build, test, clippy, nightly release)
+- [x] `cargo test --workspace` green; clippy clean; CI passes on push/PR
 
 ## Phase 1 — Network connection & Handshake (Status Ping / Pong)
 
-- [ ] `protocol`: VarInt encode/decode
-- [ ] `protocol`: packet framing (length-prefixed VarInt) + packet registry
-- [ ] `protocol`: Handshake, Status Request, Status Response, Ping, Pong packets
-- [ ] `net`: tokio TCP listener + per-connection bounded send/receive queues
-- [ ] `net`: zero-allocation read/dispatch path (pre-allocated byte buffers)
-- [ ] `net`: batch outbound packets; one flush per connection per tick
-- [ ] Handshake → Status Response → Ping/Pong round-trip works
-- [ ] Integration test: client pings server, receives motd
-- [ ] `cargo test --workspace` green
+- [x] `protocol`: VarInt encode/decode
+- [x] `protocol`: packet framing (length-prefixed VarInt) + packet registry
+- [x] `protocol`: Handshake, Status Request, Status Response, Ping, Pong packets
+- [x] `net`: tokio TCP listener + per-connection send/receive queues
+- [x] `net`: zero-allocation read/dispatch path (pre-allocated byte buffers)
+- [x] `net`: batch outbound packets; one flush per connection per tick
+- [x] Handshake → Status Response → Ping/Pong round-trip works
+- [x] Integration test: client pings server, receives motd
+- [x] `cargo test --workspace` green
 
 ## Phase 2 — Offline-mode login (Login → Configuration → Play)
 
-- [ ] `protocol`: Login Start, Login Success, Disconnect packets
+- [x] `protocol`: Login Start, Login Success, Disconnect packets
 - [ ] `protocol`: Configuration packets (registry data, finish configuration)
-- [ ] `protocol`: Join Game, Player Spawn Position packets
-- [ ] `net`: per-connection session state machine
+      — finish-configuration + plugin-message placeholder present; registry data pending
+- [x] `protocol`: Join Game, Player Spawn Position packets
+- [x] `net`: per-connection session state machine
       (Handshaking→Status→Login→Configuration→Play)
-- [ ] `core`: `PlayerSession` (UUID, profile, view distance, connection state)
-- [ ] Offline-mode login flow end-to-end (no auth/encryption)
-- [ ] Integration test: client joins, reaches Play state
-- [ ] `cargo test --workspace` green
+- [x] `core`: `PlayerSession` (UUID, profile, view distance, connection state)
+- [x] Offline-mode login flow end-to-end (no auth/encryption)
+- [x] Integration test: client joins, reaches Play state
+- [x] `cargo test --workspace` green
 
 ## Phase 3 — KeepAlive + 1 static chunk (flat stone platform)
 
@@ -54,16 +56,28 @@ done. Start with immediate setup and vertical-slice (Phases 0–4) tasks.
 
 ## Phase 4 — Multi-player movement sync + single block changes
 
-- [ ] `protocol`: Player Position And Look, Teleport Confirm, Player Movement packets
-- [ ] `protocol`: Block Update / Block Change packets
-- [ ] `world`: apply block change to chunk in place (no realloc)
-- [ ] `net`: interest management — broadcast movement/block updates to nearby players only
-- [ ] `net`: zero-copy fan-out — serialize once, slice to per-connection queues
-- [ ] `net`: one flush per connection per tick (no per-packet flush)
-- [ ] Tick loop: process all player movement once per tick
-- [ ] Integration test: N ≥ 2 players see each other move; block changes visible nearby
-- [ ] Stable 20 TPS for N players in one region
-- [ ] `cargo test --workspace` green; note RAM impact of `world`/`net`/`protocol`
+- [x] `protocol`: Player Position And Look, Teleport Confirm, Player Movement packets
+- [x] `protocol`: Block Update / Block Change packets
+- [x] `world`: apply block change to chunk in place (no realloc)
+- [x] `net`: interest management — broadcast movement/block updates to nearby players only
+- [x] `net`: zero-copy fan-out — serialize once, share `Bytes` to per-connection queues
+- [x] `net`: one flush per connection per tick (no per-packet flush)
+- [x] Tick loop: process all player movement once per tick (non-blocking socket polling)
+- [x] Integration test: N ≥ 2 players see each other move; block changes visible nearby
+- [ ] Stable 20 TPS for N players in one region (benchmark pending)
+- [x] `cargo test --workspace` green; note RAM impact of `world`/`net`/`protocol`
+
+**RAM/allocation impact (Phase 4):**
+- `protocol`: fixed-size movement/block payloads decode from slices; `KeepAlive` payload is
+  fixed 8 bytes; partial-frame decoding no longer panics or allocates.
+- `world`: one 16×256×16 `Vec<i32>` spawn chunk (~256 KiB) held by the server `WorldState`;
+  block changes mutate in place through `Chunk::set_block` with no reallocation. Region
+  sharding will replace the single chunk in Phase 5.
+- `net`: outbound payloads use reference-counted `Bytes` instead of `BytesMut`, so one
+  serialized movement/block-change frame is shared across nearby recipients with an O(1)
+  refcount clone (no deep copy per recipient). Read buffers stay pre-allocated at 64 KiB per
+  connection and the inbound queue capacity is reused between ticks. Transient encode
+  buffers are still allocated per event; pooling/batching is tuning work for Phase 7.
 
 ## Phase 5 — Entity subsystem & region sharding
 
@@ -108,5 +122,5 @@ done. Start with immediate setup and vertical-slice (Phases 0–4) tasks.
 
 ## Immediate next step
 
-Start with Phase 0 task 1: initialize the Cargo workspace. Do not proceed to Phase 1
-until Phase 0's exit criteria pass.
+Phase 4 vertical slice is implemented and tested. Confirm the 20 TPS benchmark for N
+players in one region, then proceed to Phase 5 (entity SoA + region sharding).

@@ -27,11 +27,11 @@ pub fn read_frame(buf: &mut BytesMut) -> Option<PacketFrame> {
     if buf.is_empty() {
         return None;
     }
-    let (_value, consumed) = crate::varint::read_varint(buf).unwrap();
-    if buf.len() < consumed {
+    let (length, consumed) = crate::varint::read_varint(buf)?;
+    if length < 0 {
         return None;
     }
-    let length = crate::varint::read_varint(buf).unwrap().0 as usize;
+    let length = length as usize;
     if buf.len() < consumed + length {
         return None;
     }
@@ -59,5 +59,29 @@ mod tests {
         let mut mutable = BytesMut::from(&out[..]);
         let frame = read_frame(&mut mutable).unwrap();
         assert_eq!(&frame.payload[..], payload);
+    }
+
+    #[test]
+    fn partial_frame_returns_none() {
+        let mut buf = BytesMut::from(&[0x80u8][..]);
+        assert!(read_frame(&mut buf).is_none());
+
+        let mut buf = BytesMut::from(&[0x05u8, 1, 2][..]);
+        assert!(read_frame(&mut buf).is_none());
+
+        buf.extend_from_slice(&[3, 4, 5]);
+        let frame = read_frame(&mut buf).unwrap();
+        assert_eq!(&frame.payload[..], &[1, 2, 3, 4, 5]);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn frame_with_large_length_prefix() {
+        let payload = vec![7u8; 300];
+        let mut out = BytesMut::new();
+        write_frame(&mut out, &payload);
+        let mut mutable = BytesMut::from(&out[..]);
+        let frame = read_frame(&mut mutable).unwrap();
+        assert_eq!(&frame.payload[..], &payload[..]);
     }
 }

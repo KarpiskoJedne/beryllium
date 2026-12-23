@@ -1,11 +1,11 @@
 //! Outbound packet batching: coalesce per connection, flush once per tick.
 
-use bytes::BytesMut;
+use bytes::Bytes;
 
 /// A batch of outbound payloads for a single connection.
 #[derive(Default)]
 pub struct OutboundBatch {
-    pub payloads: Vec<BytesMut>,
+    pub payloads: Vec<Bytes>,
 }
 
 impl OutboundBatch {
@@ -13,7 +13,7 @@ impl OutboundBatch {
         Self::default()
     }
 
-    pub fn push(&mut self, payload: BytesMut) {
+    pub fn push(&mut self, payload: Bytes) {
         self.payloads.push(payload);
     }
 

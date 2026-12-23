@@ -1,17 +1,18 @@
 //! Per-connection state with bounded send/receive queues.
 //!
 //! The `Connection` owns the TCP stream and a pre-allocated read buffer.
-//! The server tick loop drives each connection: it reads bytes into the
-//! read buffer, decodes length-prefixed VarInt frames, dispatches them,
-//! and flushes encoded response payloads once per tick. All socket I/O
-//! happens on the tick loop (no background task), keeping the model simple
-//! and allocation-free on the hot path.
+//! The server tick loop drives each connection: it polls bytes without
+//! blocking into the read buffer, decodes length-prefixed VarInt frames,
+//! dispatches them, and flushes encoded response payloads once per tick.
+//! All socket I/O happens on the tick loop (no background task), keeping the
+//! model simple and allocation-free on the hot path.
 
 use beryllium_core::PlayerSession;
+use beryllium_protocol::packets::PlayerPositionAndLook;
 use beryllium_protocol::{PacketFrame, read_frame};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
@@ -21,20 +22,36 @@ const READ_BUFFER_SIZE: usize = 64 * 1024;
 /// How often to send a KeepAlive packet (2 seconds).
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Outcome of a non-blocking socket poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadStatus {
+    /// Bytes were read and decoded into `inbound`.
+    Data(usize),
+    /// No bytes available right now; try again next tick.
+    WouldBlock,
+    /// Peer closed the connection.
+    Eof,
+}
+
 /// A single player connection, owned by the server tick loop.
 pub struct Connection {
     pub id: u64,
     pub session: super::session::SessionState,
     /// Player game session (populated once login completes).
     pub player_session: Option<PlayerSession>,
+    /// Last known player block position (for interest-based broadcasting).
+    pub position: Option<beryllium_core::BlockPos>,
+    /// Last known full pose (position + rotation), used to sync new joiners.
+    pub last_pose: Option<PlayerPositionAndLook>,
     /// Underlying TCP stream, owned by this connection.
     pub stream: TcpStream,
     /// Pre-allocated read buffer (reused across reads to avoid allocation).
     pub read_buf: BytesMut,
-    /// Decoded packets awaiting dispatch (filled by `read_and_decode`).
+    /// Decoded packets awaiting dispatch (filled by `poll_read_and_decode`).
     pub inbound: Vec<PacketFrame>,
     /// Encoded payloads buffered for this tick, written in one flush.
-    pub pending_outbound: Vec<BytesMut>,
+    /// Payloads are reference-counted `Bytes`, so broadcast fan-out is zero-copy.
+    pub pending_outbound: Vec<Bytes>,
     /// Whether MapChunk has been sent to this client.
     pub chunk_sent: bool,
     /// Last KeepAlive ID sent (used to match responses).
@@ -50,6 +67,8 @@ impl Connection {
             id,
             session: super::session::SessionState::Handshaking,
             player_session: None,
+            position: None,
+            last_pose: None,
             stream,
             read_buf: BytesMut::with_capacity(READ_BUFFER_SIZE),
             inbound: Vec::with_capacity(16),
@@ -60,46 +79,50 @@ impl Connection {
         }
     }
 
-    /// Read bytes from the socket and decode all complete frames into `inbound`.
-    pub async fn read_and_decode(&mut self) -> std::io::Result<usize> {
-        let n = self.stream.read_buf(&mut self.read_buf).await?;
-        if n == 0 {
-            return Ok(0);
+    /// Poll the socket without blocking and decode all complete frames into
+    /// `inbound`.
+    ///
+    /// Using `try_read_buf` keeps the simulation tick non-blocking: a quiet
+    /// connection never stalls the tick loop or other players.
+    pub fn poll_read_and_decode(&mut self) -> std::io::Result<ReadStatus> {
+        match self.stream.try_read_buf(&mut self.read_buf) {
+            Ok(0) => Ok(ReadStatus::Eof),
+            Ok(n) => {
+                self.inbound.clear();
+                while let Some(frame) = read_frame(&mut self.read_buf) {
+                    self.inbound.push(frame);
+                }
+                debug!(
+                    connection_id = self.id,
+                    bytes_read = n,
+                    bytes_in_buf = self.read_buf.len(),
+                    decoded_packets = self.inbound.len(),
+                    "read bytes"
+                );
+                Ok(ReadStatus::Data(n))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(ReadStatus::WouldBlock),
+            Err(e) => Err(e),
         }
-        debug!(
-            connection_id = self.id,
-            bytes_read = n,
-            bytes_in_buf = self.read_buf.len(),
-            "read bytes"
-        );
-        self.inbound.clear();
-        loop {
-            let frame = match read_frame(&mut self.read_buf) {
-                Some(f) => f,
-                None => break,
-            };
-            self.inbound.push(frame);
-        }
-        Ok(n)
     }
 
     /// Enqueue an encoded payload to be flushed this tick.
-    pub fn enqueue_outbound(&mut self, payload: BytesMut) {
+    pub fn enqueue_outbound(&mut self, payload: Bytes) {
         self.pending_outbound.push(payload);
     }
 
-    /// Flush all pending outbound payloads to the socket in one write + flush.
+    /// Flush all pending outbound payloads to the socket once per tick.
     pub async fn flush_outbound(&mut self) -> std::io::Result<()> {
         if self.pending_outbound.is_empty() {
             return Ok(());
         }
         for payload in self.pending_outbound.drain(..) {
-            self.stream.write_all(&payload).await?;
+            self.stream.write_all(&payload[..]).await?;
         }
         self.stream.flush().await?;
         debug!(
             connection_id = self.id,
-            flushed = self.pending_outbound.capacity(),
+            capacity = self.pending_outbound.capacity(),
             "flushed outbound payloads"
         );
         Ok(())

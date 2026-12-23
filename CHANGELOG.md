@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Initial repository structure with Cargo workspace (`core`, `protocol`, `net`,
   `world`, `storage`, `entity`, `server`).
 - Phase 1: TCP listener, VarInt packet framing, Handshake/Status ping/pong.
+- Phase 2: offline-mode login (`Login Start` → `Login Success` → `Join Game` →
+  Play), `PlayerSession`, and session state machine.
+- Phase 3: `KeepAlive` timer/response handling and static flat stone spawn chunk
+  (`MapChunk` + `PlayerSpawnPosition`).
+- Phase 4: multi-player movement sync and single block changes with
+  interest-based, zero-copy `Bytes` broadcast fan-out and mutable in-memory
+  spawn chunk (`WorldState`).
 - `net::Connection` with per-connection bounded queues and zero-allocation hot path.
 - `net::dispatcher` for packet dispatch and session state transitions.
 - `core`: `EntityId`, `BlockPos`, `TickRate`, `Profiler`.
@@ -35,7 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - None yet
 
 ### Fixed
-- None yet
+- Partial frame headers no longer panic in `read_frame`.
+- `Handshake` port encoding now matches the big-endian `u16` wire format.
+- `PlayerMovement` decode validates its full 33-byte payload.
+- `KeepAlive` encode writes the full 8-byte payload expected by the decoder.
+- `MapChunk` payloads are now length-prefixed when sent on Play entry.
 
 ### Security
 - None yet

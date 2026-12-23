@@ -12,11 +12,18 @@ pub const LOGIN_START_ID: i32 = 0x00;
 pub const LOGIN_SUCCESS_ID: i32 = 0x02;
 /// Packet identifiers for the Configuration state.
 pub const CONFIGURATION_FINISH_ID: i32 = 0x01;
-/// Packet identifiers for the Play state.
-pub const PLAY_JOIN_GAME_ID: i32 = 0x03;
+/// Packet identifiers for the Play state (clientbound: server → client).
+pub const PLAY_JOIN_GAME_ID: i32 = 0x01;
 pub const PLAY_SPAWN_POSITION_ID: i32 = 0x07;
 pub const PLAY_KEEPALIVE_ID: i32 = 0x00;
 pub const PLAY_MAP_CHUNK_ID: i32 = 0x17;
+pub const PLAY_PLAYER_POSITION_LOOK_ID: i32 = 0x06;
+pub const PLAY_BLOCK_CHANGE_ID: i32 = 0x0B;
+
+/// Packet identifiers for the Play state (serverbound: client → server).
+pub const PLAY_TELEPORT_CONFIRM_ID: i32 = 0x00;
+pub const PLAY_PLAYER_POSITION_ID: i32 = 0x05;
+pub const PLAY_BLOCK_ACTION_ID: i32 = 0x0B;
 
 /// Handshake packet (0x00 in Handshaking state).
 #[derive(Debug, Clone)]
@@ -101,8 +108,8 @@ pub struct KeepAlive {
     pub id: i32,
 }
 
-/// Player Position And Look packet (0x05 in Play).
-#[derive(Debug, Clone)]
+/// Player Position And Look packet (0x06 clientbound in Play).
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlayerPositionAndLook {
     pub x: f64,
     pub y: f64,
@@ -111,13 +118,35 @@ pub struct PlayerPositionAndLook {
     pub pitch: f32,
 }
 
-/// Block Update packet (0x0B in Play).
-#[derive(Debug, Clone)]
-pub struct BlockUpdate {
+/// Player Movement packet (0x05 serverbound in Play).
+///
+/// Sent by the client to report position/rotation changes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerMovement {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+}
+
+/// Block Change packet (0x0B both directions in Play).
+///
+/// Clientbound: server tells client about a block change.
+/// Serverbound: client tells server about a block break/place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockChange {
     pub x: i32,
     pub y: i32,
     pub z: i32,
     pub block_id: i32,
+}
+
+/// Teleport Confirm packet (0x00 serverbound in Play).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeleportConfirm {
+    pub teleport_id: i32,
 }
 
 /// MapChunk packet (0x17 in Play).
@@ -133,7 +162,7 @@ impl Handshake {
         crate::varint::write_varint(buf, self.protocol_version);
         crate::varint::write_varint(buf, self.server_address.len() as i32);
         buf.extend_from_slice(self.server_address.as_bytes());
-        crate::varint::write_varint(buf, self.server_port as i32);
+        buf.extend_from_slice(&self.server_port.to_be_bytes());
         crate::varint::write_varint(buf, self.next_state);
     }
 }
@@ -159,7 +188,8 @@ impl Pong {
 
 impl KeepAlive {
     pub fn encode(&self, buf: &mut BytesMut) {
-        buf.extend_from_slice(&self.id.to_be_bytes());
+        // Wire payload is an 8-byte big-endian i64, matching `decode`.
+        buf.extend_from_slice(&i64::from(self.id).to_be_bytes());
     }
 
     pub fn decode(buf: &mut &[u8]) -> Option<Self> {
@@ -174,12 +204,116 @@ impl KeepAlive {
     }
 }
 
-impl BlockUpdate {
+impl PlayerPositionAndLook {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        buf.extend_from_slice(&self.x.to_be_bytes());
+        buf.extend_from_slice(&self.y.to_be_bytes());
+        buf.extend_from_slice(&self.z.to_be_bytes());
+        buf.extend_from_slice(&self.yaw.to_be_bytes());
+        buf.extend_from_slice(&self.pitch.to_be_bytes());
+        buf.put_u8(0x00); // flags: no relative movement
+        crate::varint::write_varint(buf, 0); // teleport_id
+    }
+
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        if buf.len() < 33 {
+            return None;
+        }
+        let x = f64::from_be_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]);
+        let y = f64::from_be_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ]);
+        let z = f64::from_be_bytes([
+            buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+        ]);
+        let yaw = f32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]);
+        let pitch = f32::from_be_bytes([buf[28], buf[29], buf[30], buf[31]]);
+        // byte 32 is flags; followed by a VarInt teleport id.
+        buf.advance(33);
+        let _teleport_id = crate::varint::read_varint_advance(buf)?;
+        Some(Self {
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+        })
+    }
+}
+
+impl PlayerMovement {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        buf.extend_from_slice(&self.x.to_be_bytes());
+        buf.extend_from_slice(&self.y.to_be_bytes());
+        buf.extend_from_slice(&self.z.to_be_bytes());
+        buf.extend_from_slice(&self.yaw.to_be_bytes());
+        buf.extend_from_slice(&self.pitch.to_be_bytes());
+        buf.put_u8(if self.on_ground { 1 } else { 0 });
+    }
+
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        if buf.len() < 33 {
+            return None;
+        }
+        let x = f64::from_be_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]);
+        let y = f64::from_be_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ]);
+        let z = f64::from_be_bytes([
+            buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+        ]);
+        let yaw = f32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]);
+        let pitch = f32::from_be_bytes([buf[28], buf[29], buf[30], buf[31]]);
+        let on_ground = buf[32] != 0;
+        buf.advance(33);
+        Some(Self {
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            on_ground,
+        })
+    }
+}
+
+impl BlockChange {
     pub fn encode(&self, buf: &mut BytesMut) {
         buf.extend_from_slice(&self.x.to_be_bytes());
         buf.extend_from_slice(&self.y.to_be_bytes());
         buf.extend_from_slice(&self.z.to_be_bytes());
         crate::varint::write_varint(buf, self.block_id);
+    }
+
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        if buf.len() < 12 {
+            return None;
+        }
+        let x = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let y = i32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let z = i32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        buf.advance(12);
+        let block_id = crate::varint::read_varint_advance(buf)?;
+        Some(Self { x, y, z, block_id })
+    }
+}
+
+impl TeleportConfirm {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        buf.extend_from_slice(&self.teleport_id.to_be_bytes());
+    }
+
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        if buf.len() < 4 {
+            return None;
+        }
+        let teleport_id = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        buf.advance(4);
+        Some(Self { teleport_id })
     }
 }
 
@@ -436,5 +570,128 @@ impl MapChunk {
         crate::varint::write_varint(&mut buf, 0);
 
         buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_movement_roundtrip() {
+        let original = PlayerMovement {
+            x: 1.5,
+            y: 65.0,
+            z: -3.25,
+            yaw: 90.0,
+            pitch: -15.5,
+            on_ground: true,
+        };
+        let mut buf = BytesMut::new();
+        original.encode(&mut buf);
+        assert_eq!(buf.len(), 33);
+
+        let mut slice = &buf[..];
+        let decoded = PlayerMovement::decode(&mut slice).unwrap();
+        assert_eq!(decoded, original);
+        assert!(slice.is_empty());
+    }
+
+    #[test]
+    fn player_movement_rejects_truncated() {
+        let original = PlayerMovement {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: false,
+        };
+        let mut buf = BytesMut::new();
+        original.encode(&mut buf);
+        for cut in 0..buf.len() {
+            let mut slice = &buf[..cut];
+            assert!(PlayerMovement::decode(&mut slice).is_none(), "cut={cut}");
+        }
+    }
+
+    #[test]
+    fn player_position_and_look_roundtrip() {
+        let original = PlayerPositionAndLook {
+            x: 12.25,
+            y: 64.0,
+            z: -8.75,
+            yaw: 45.0,
+            pitch: 10.0,
+        };
+        let mut buf = BytesMut::new();
+        original.encode(&mut buf);
+
+        let mut slice = &buf[..];
+        let decoded = PlayerPositionAndLook::decode(&mut slice).unwrap();
+        assert_eq!(decoded, original);
+        assert!(slice.is_empty());
+    }
+
+    #[test]
+    fn block_change_roundtrip() {
+        let original = BlockChange {
+            x: -10,
+            y: 64,
+            z: 30,
+            block_id: 42,
+        };
+        let mut buf = BytesMut::new();
+        original.encode(&mut buf);
+
+        let mut slice = &buf[..];
+        let decoded = BlockChange::decode(&mut slice).unwrap();
+        assert_eq!(decoded, original);
+        assert!(slice.is_empty());
+    }
+
+    #[test]
+    fn teleport_confirm_roundtrip() {
+        let original = TeleportConfirm { teleport_id: 7 };
+        let mut buf = BytesMut::new();
+        original.encode(&mut buf);
+
+        let mut slice = &buf[..];
+        let decoded = TeleportConfirm::decode(&mut slice).unwrap();
+        assert_eq!(decoded, original);
+        assert!(slice.is_empty());
+    }
+
+    #[test]
+    fn keepalive_roundtrip_is_eight_bytes() {
+        let original = KeepAlive { id: 42 };
+        let mut buf = BytesMut::new();
+        original.encode(&mut buf);
+        assert_eq!(buf.len(), 8);
+
+        let mut slice = &buf[..];
+        let decoded = KeepAlive::decode(&mut slice).unwrap();
+        assert_eq!(decoded.id, 42);
+        assert!(slice.is_empty());
+    }
+
+    #[test]
+    fn handshake_roundtrip() {
+        let original = Handshake {
+            protocol_version: 763,
+            server_address: "localhost".to_string(),
+            server_port: 25565,
+            next_state: 2,
+        };
+        let mut buf = BytesMut::new();
+        original.encode(&mut buf);
+
+        let mut slice = &buf[..];
+        let decoded = Handshake::decode(&mut slice).unwrap();
+        assert_eq!(decoded.protocol_version, 763);
+        assert_eq!(decoded.server_address, "localhost");
+        assert_eq!(decoded.server_port, 25565);
+        assert_eq!(decoded.next_state, 2);
+        assert!(slice.is_empty());
     }
 }
