@@ -7,7 +7,7 @@
 ###############################################################################
 # Stage 1 — Build
 ###############################################################################
-FROM rust:1.75-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 WORKDIR /beryllium
 
@@ -58,9 +58,9 @@ EXPOSE 25565/tcp
 # Run as non-root user
 USER beryllium
 
-# Healthcheck: verify the binary is present and executable
+# Healthcheck: verify the binary answers --version
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["/usr/local/bin/beryllium", "--version"] || exit 1
+    CMD ["/usr/local/bin/beryllium", "--version"]
 
 ENTRYPOINT ["/usr/local/bin/beryllium"]
 CMD []

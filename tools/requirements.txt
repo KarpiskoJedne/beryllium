@@ -1,6 +1,2 @@
-# Beryllium Python tools dependencies
-asyncio-mqtt>=0.12.0
-colorama>=0.4.6
-numpy>=1.26.0
+# Optional terminal UI for tools/loadtest/loadtest.py
 rich>=13.7.0
-typer>=0.12.0
