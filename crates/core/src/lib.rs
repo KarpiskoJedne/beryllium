@@ -6,11 +6,15 @@
 pub mod ids;
 pub mod math;
 pub mod profiler;
+pub mod queue;
+pub mod region;
 pub mod session;
 pub mod tick;
 
 pub use ids::EntityId;
 pub use math::BlockPos;
+pub use queue::BoundedQueue;
+pub use region::Region;
 pub use session::PlayerSession;
 pub use tick::TickRate;
 

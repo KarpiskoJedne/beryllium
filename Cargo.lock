@@ -45,6 +45,7 @@ name = "beryllium-server"
 version = "0.1.0"
 dependencies = [
  "beryllium-core",
+ "beryllium-entity",
  "beryllium-net",
  "beryllium-protocol",
  "beryllium-world",

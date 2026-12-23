@@ -6,6 +6,7 @@ description = "entry point, configuration, region and network orchestration"
 
 [dependencies]
 beryllium-core = { path = "../core" }
+beryllium-entity = { path = "../entity" }
 beryllium-net = { path = "../net" }
 beryllium-protocol = { path = "../protocol" }
 beryllium-world = { path = "../world" }

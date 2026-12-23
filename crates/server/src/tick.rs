@@ -1,9 +1,10 @@
 //! Server simulation tick: poll connections, dispatch packets, update the
 //! world, fan out interest-filtered broadcasts, and flush once per connection.
 
+use crate::region::{RegionCluster, RegionEvent, RegionMessage};
 use crate::world::WorldState;
-use beryllium_core::BlockPos;
-use beryllium_net::{Connection, ReadStatus, dispatch, session::SessionState};
+use beryllium_core::{BlockPos, EntityId, Region};
+use beryllium_net::{Connection, DispatchResult, ReadStatus, dispatch, session::SessionState};
 use beryllium_protocol::packets::*;
 use beryllium_protocol::{PacketFrame, varint, write_frame};
 use bytes::{Bytes, BytesMut};
@@ -255,11 +256,350 @@ pub async fn run_tick(connections: &mut HashMap<u64, Connection>, world: &mut Wo
     }
 }
 
+/// Run one network tick against a region cluster.
+///
+/// Socket polling, dispatch, interest fan-out, KeepAlive and flush stay on the
+/// async network loop. World mutations and entity updates are sent as
+/// lock-free messages to the owning region thread; block-change broadcasts
+/// come back through the region outbox and are fanned out to nearby players.
+pub async fn run_sharded_tick(connections: &mut HashMap<u64, Connection>, cluster: &RegionCluster) {
+    let mut to_close: Vec<u64> = Vec::new();
+    let mut pending: Vec<PendingBroadcast> = Vec::new();
+    let mut joined: Vec<u64> = Vec::new();
+
+    // ── Pass 1: poll sockets, decode, dispatch ──
+    for (id, conn) in connections.iter_mut() {
+        match conn.poll_read_and_decode() {
+            Ok(ReadStatus::Eof) => {
+                debug!(connection_id = *id, "peer closed connection");
+                conn.session = SessionState::Closed;
+                to_close.push(*id);
+                continue;
+            }
+            Ok(ReadStatus::Data(_) | ReadStatus::WouldBlock) => {}
+            Err(e) => {
+                warn!(connection_id = *id, %e, "read error");
+                conn.session = SessionState::Closed;
+                to_close.push(*id);
+                continue;
+            }
+        }
+
+        if conn.inbound.is_empty() {
+            continue;
+        }
+
+        let mut packets = std::mem::take(&mut conn.inbound);
+        for frame in packets.drain(..) {
+            let previous_state = conn.session;
+            let result: DispatchResult = dispatch(conn.session, &frame);
+
+            if previous_state == SessionState::Play
+                && let Ok(keepalive_id) = decode_keepalive_id(&frame)
+            {
+                conn.handle_keepalive_response(keepalive_id);
+            }
+
+            conn.session = result.next_state;
+
+            if let Some(mut session) = result.created_session {
+                // Use the connection ID as a server-unique player entity ID.
+                session.entity_id = EntityId::new(*id);
+                info!(
+                    connection_id = *id,
+                    entity_id = session.entity_id.value(),
+                    uuid = %session.uuid,
+                    username = %session.username,
+                    "player session created"
+                );
+                conn.player_session = Some(session);
+            }
+
+            if let Some(reason) = result.disconnect {
+                warn!(connection_id = *id, %reason, "disconnecting");
+                conn.session = SessionState::Closed;
+                to_close.push(*id);
+                break;
+            }
+
+            for response in result.responses {
+                conn.enqueue_outbound(response);
+            }
+
+            if previous_state != SessionState::Play
+                && conn.session == SessionState::Play
+                && !conn.chunk_sent
+            {
+                enter_play_sharded(conn);
+                let entity_id = conn
+                    .player_session
+                    .as_ref()
+                    .map(|session| session.entity_id)
+                    .unwrap_or_else(|| EntityId::new(*id));
+                let spawn_region = Region::from_block(SPAWN_POSITION);
+                let spawn_position = [
+                    f64::from(SPAWN_POSITION.x),
+                    f64::from(SPAWN_POSITION.y),
+                    f64::from(SPAWN_POSITION.z),
+                ];
+                if cluster
+                    .send(
+                        spawn_region,
+                        RegionMessage::PlayerEntered {
+                            entity_id,
+                            position: spawn_position,
+                        },
+                    )
+                    .is_err()
+                {
+                    debug!(
+                        connection_id = *id,
+                        "spawn region unavailable or inbox full"
+                    );
+                }
+                joined.push(*id);
+            }
+
+            if let Some(pose) = result.player_pose {
+                let position = pose_to_block_pos(&pose);
+                let moved_position = [pose.x, pose.y, pose.z];
+                let old_region = conn.position.map(Region::from_block);
+                let new_region = Region::from_block(position);
+                conn.position = Some(position);
+                conn.last_pose = Some(pose);
+                if let Some(session) = conn.player_session.as_mut() {
+                    session.position = position;
+                }
+                let entity_id = conn
+                    .player_session
+                    .as_ref()
+                    .map(|session| session.entity_id)
+                    .unwrap_or_else(|| EntityId::new(*id));
+
+                match old_region {
+                    Some(old) if old != new_region => {
+                        let _ = cluster.send(old, RegionMessage::PlayerLeft { entity_id });
+                        let _ = cluster.send(
+                            new_region,
+                            RegionMessage::PlayerEntered {
+                                entity_id,
+                                position: moved_position,
+                            },
+                        );
+                    }
+                    None => {
+                        let _ = cluster.send(
+                            new_region,
+                            RegionMessage::PlayerEntered {
+                                entity_id,
+                                position: moved_position,
+                            },
+                        );
+                    }
+                    _ => {
+                        let _ = cluster.send(
+                            new_region,
+                            RegionMessage::PlayerMoved {
+                                entity_id,
+                                position: moved_position,
+                            },
+                        );
+                    }
+                }
+            }
+
+            if result.block_changes.is_empty() {
+                for broadcast in result.broadcasts {
+                    pending.push(PendingBroadcast {
+                        payload: broadcast.payload,
+                        center: broadcast.center,
+                        sender_id: *id,
+                    });
+                }
+            } else {
+                // Block actions carry one encoded broadcast per block change;
+                // let the owning region apply and validate the change first.
+                let mut broadcasts = result.broadcasts.into_iter();
+                for change in result.block_changes {
+                    let Some(broadcast) = broadcasts.next() else {
+                        continue;
+                    };
+                    let center = BlockPos::new(change.x, change.y, change.z);
+                    let region = Region::from_block(center);
+                    if cluster
+                        .send(
+                            region,
+                            RegionMessage::BlockChange {
+                                change,
+                                broadcast: broadcast.payload,
+                                source_id: *id,
+                            },
+                        )
+                        .is_err()
+                    {
+                        debug!(
+                            connection_id = *id,
+                            %region,
+                            "region unavailable or inbox full; block change dropped"
+                        );
+                    }
+                }
+            }
+        }
+
+        packets.clear();
+        conn.inbound = packets;
+    }
+
+    // ── Pass 1.25: drain region outboxes (validated block broadcasts) ──
+    for region in cluster.regions() {
+        while let Some(event) = cluster.try_recv_event(region) {
+            if let RegionEvent::Broadcast {
+                payload,
+                center,
+                source_id,
+            } = event
+            {
+                pending.push(PendingBroadcast {
+                    payload,
+                    center,
+                    sender_id: source_id,
+                });
+            }
+        }
+    }
+
+    // ── Pass 1.5: sync new joiners with nearby players ──
+    for &joined_id in &joined {
+        let Some(joined_conn) = connections.get(&joined_id) else {
+            continue;
+        };
+        if joined_conn.session != SessionState::Play {
+            continue;
+        }
+        let Some(join_pose) = joined_conn.last_pose.clone() else {
+            continue;
+        };
+        let observer_view = joined_conn
+            .player_session
+            .as_ref()
+            .map(|s| s.view_distance)
+            .unwrap_or(DEFAULT_VIEW_DISTANCE);
+
+        pending.push(PendingBroadcast {
+            payload: encode_player_pose(&join_pose),
+            center: SPAWN_POSITION,
+            sender_id: joined_id,
+        });
+
+        let mut snapshot = Vec::new();
+        for (other_id, other) in connections.iter() {
+            if *other_id == joined_id
+                || joined.contains(other_id)
+                || other.session != SessionState::Play
+            {
+                continue;
+            }
+            let Some(other_pos) = other.position else {
+                continue;
+            };
+            let Some(other_pose) = other.last_pose.as_ref() else {
+                continue;
+            };
+            if within_interest(other_pos, SPAWN_POSITION, observer_view) {
+                snapshot.push(encode_player_pose(other_pose));
+            }
+        }
+        if let Some(conn) = connections.get_mut(&joined_id) {
+            for frame in snapshot {
+                conn.enqueue_outbound(frame);
+            }
+        }
+    }
+
+    // ── Pass 2: interest-based fan-out ──
+    for broadcast in &pending {
+        for (id, conn) in connections.iter_mut() {
+            if *id == broadcast.sender_id || conn.session != SessionState::Play {
+                continue;
+            }
+            let Some(observer_pos) = conn.position else {
+                continue;
+            };
+            let view_distance = conn
+                .player_session
+                .as_ref()
+                .map(|s| s.view_distance)
+                .unwrap_or(DEFAULT_VIEW_DISTANCE);
+            if within_interest(broadcast.center, observer_pos, view_distance) {
+                conn.enqueue_outbound(broadcast.payload.clone());
+            }
+        }
+    }
+
+    // ── Pass 3: KeepAlive + one flush per connection ──
+    for (id, conn) in connections.iter_mut() {
+        if conn.session == SessionState::Closed {
+            continue;
+        }
+        if conn.session == SessionState::Play
+            && let Some(keepalive_id) = conn.tick_keepalive()
+        {
+            conn.enqueue_outbound(encode_keepalive(keepalive_id));
+            debug!(connection_id = *id, keepalive_id, "sent keepalive");
+        }
+
+        if let Err(e) = conn.flush_outbound().await {
+            warn!(connection_id = *id, %e, "flush error");
+            conn.session = SessionState::Closed;
+            to_close.push(*id);
+        }
+    }
+
+    // ── Pass 4: drop closed connections and remove region entities ──
+    for id in to_close {
+        if let Some(conn) = connections.remove(&id)
+            && let Some(position) = conn.position
+        {
+            let entity_id = conn
+                .player_session
+                .as_ref()
+                .map(|session| session.entity_id)
+                .unwrap_or_else(|| EntityId::new(id));
+            let region = Region::from_block(position);
+            let _ = cluster.send(region, RegionMessage::PlayerLeft { entity_id });
+        }
+    }
+}
+
 /// Put a connection into Play: send chunk + spawn position and initialize its
 /// tracked pose at the spawn point.
 fn enter_play(conn: &mut Connection, world: &WorldState) {
     conn.chunk_sent = true;
     conn.enqueue_outbound(frame_payload(world.encode_map_chunk_payload()));
+    conn.enqueue_outbound(encode_spawn_position(SPAWN_POSITION));
+
+    let spawn_pose = PlayerPositionAndLook {
+        x: f64::from(SPAWN_POSITION.x),
+        y: f64::from(SPAWN_POSITION.y),
+        z: f64::from(SPAWN_POSITION.z),
+        yaw: 0.0,
+        pitch: 0.0,
+    };
+    conn.position = Some(SPAWN_POSITION);
+    conn.last_pose = Some(spawn_pose);
+    if let Some(session) = conn.player_session.as_mut() {
+        session.position = SPAWN_POSITION;
+    }
+    info!(connection_id = conn.id, "sent map chunk and spawn position");
+}
+
+/// Sharded variant of `enter_play`: uses the static flat spawn chunk payload
+/// owned by the spawn region thread.
+fn enter_play_sharded(conn: &mut Connection) {
+    conn.chunk_sent = true;
+    let chunk_payload = MapChunk::encode(0, 0, &[0, 1]);
+    conn.enqueue_outbound(frame_payload(chunk_payload));
     conn.enqueue_outbound(encode_spawn_position(SPAWN_POSITION));
 
     let spawn_pose = PlayerPositionAndLook {

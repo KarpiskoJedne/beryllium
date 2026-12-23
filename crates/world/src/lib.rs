@@ -7,9 +7,10 @@ pub mod chunk;
 pub mod palette;
 pub mod region;
 
+pub use beryllium_core::Region;
 pub use chunk::Chunk;
 pub use palette::Palette;
-pub use region::RegionId;
+pub use region::{RegionId, RegionWorld};
 
 #[cfg(test)]
 mod tests {

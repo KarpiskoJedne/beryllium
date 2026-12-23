@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Phase 4: multi-player movement sync and single block changes with
   interest-based, zero-copy `Bytes` broadcast fan-out and mutable in-memory
   spawn chunk (`WorldState`).
+- Phase 5: SoA entity storage with pooled slots/flags, region sharding
+  (`Region`/`RegionWorld`) with one simulation thread per region, lock-free
+  bounded MPMC queues for cross-region messages, entity activation range and
+  tick spreading, background pathfinding worker pool, per-region TPS metrics,
+  and sharded network tick routing (`run_sharded_tick`).
 - `net::Connection` with per-connection bounded queues and zero-allocation hot path.
 - `net::dispatcher` for packet dispatch and session state transitions.
 - `core`: `EntityId`, `BlockPos`, `TickRate`, `Profiler`.
@@ -42,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - None yet
 
 ### Fixed
+- Server accept loop no longer blocks the network tick while waiting for new
+  connections; `listener.accept()` is polled concurrently with the tick timer.
 - Partial frame headers no longer panic in `read_frame`.
 - `Handshake` port encoding now matches the big-endian `u16` wire format.
 - `PlayerMovement` decode validates its full 33-byte payload.

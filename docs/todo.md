@@ -81,18 +81,37 @@ done. Start with immediate setup and vertical-slice (Phases 0–4) tasks.
 
 ## Phase 5 — Entity subsystem & region sharding
 
-- [ ] `entity`: SoA entity arrays (position, velocity, type, flags)
-- [ ] `entity`: object pool for entity allocation/reuse (zero alloc in tick)
-- [ ] `core`: `Region` type; world split into independent regions
-- [ ] `net`/`server`: each region owned by one simulation thread
-- [ ] Bounded lock-free MPMC/SPSC queues for cross-region messages
-- [ ] Entity activation range (tick only entities near players)
-- [ ] Tick spreading: stagger entity updates across ticks
-- [ ] Pathfinding/AI offloaded to background workers
-- [ ] Per-region TPS monitoring
-- [ ] No `Arc<Mutex<World>>` or global `RwLock` anywhere
-- [ ] Integration test: M regions simulate in parallel; stable per-region TPS
-- [ ] `cargo test --workspace` green
+- [x] `entity`: SoA entity arrays (position, velocity, type, flags)
+- [x] `entity`: object pool for entity allocation/reuse (zero alloc in tick)
+- [x] `core`: `Region` type; world split into independent regions
+- [x] `net`/`server`: each region owned by one simulation thread
+- [x] Bounded lock-free MPMC/SPSC queues for cross-region messages
+- [x] Entity activation range (tick only entities near players)
+- [x] Tick spreading: stagger entity updates across ticks
+- [x] Pathfinding/AI offloaded to background workers
+- [x] Per-region TPS monitoring
+- [x] No `Arc<Mutex<World>>` or global `RwLock` anywhere
+- [x] Integration test: M regions simulate in parallel; stable per-region TPS
+- [x] `cargo test --workspace` green
+
+**RAM/allocation impact (Phase 5):**
+- `world`: `RegionWorld` owns a fixed 64-slot chunk table (8×8 chunks per
+  region); each loaded chunk still allocates a ~256 KiB `Vec<i32>` until chunk
+  storage and LRU eviction in Phases 6–7. The spawn region loads one flat chunk
+  (~256 KiB); `apply_block_change` mutates it in place without reallocating.
+- `entity`: `EntitySoA` preallocates component vectors (position, velocity,
+  flags, active, ids, types) to a fixed per-region capacity (default 1024,
+  ~90 KiB/region), and `EntityPool` slots are reused from a free list so spawns
+  and despawns never reallocate in ticks. Activation culling and tick spreading
+  iterate flat arrays with no per-entity allocation. Pathfinding workers allocate
+  bounded `Vec<BlockPos>` results (≤256 steps) off the region thread; the region
+  only applies the returned waypoint. `BoundedQueue` rings are preallocated at
+  startup (power-of-two capacity), so message passing does not allocate.
+- `server`/`net`: `run_sharded_tick` keeps the zero-copy `Bytes` fan-out and
+  routes movement/block changes through bounded region inboxes; block-change
+  broadcasts return via region outboxes as the same shared `Bytes`. `net` and
+  `protocol` were unchanged. Transient per-tick routing vectors still allocate
+  and remain a Phase 7 tuning target.
 
 ## Phase 6 — Custom storage, encryption, io_uring
 
@@ -122,5 +141,7 @@ done. Start with immediate setup and vertical-slice (Phases 0–4) tasks.
 
 ## Immediate next step
 
-Phase 4 vertical slice is implemented and tested. Confirm the 20 TPS benchmark for N
-players in one region, then proceed to Phase 5 (entity SoA + region sharding).
+Phase 5 is implemented and tested (SoA entities, object pool, region sharding,
+lock-free queues, activation range, tick spreading, background pathfinding, and
+per-region TPS metrics). Proceed to Phase 6: custom storage, encryption, and
+io_uring on dedicated background threads.

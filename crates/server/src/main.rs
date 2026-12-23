@@ -1,14 +1,13 @@
 //! Beryllium Minecraft server entry point.
 //!
-//! Phase 4: binds a TCP listener, accepts player connections, polls packets
-//! without blocking on the 20 TPS tick loop, dispatches Handshake/Status/
-//! Login/Configuration/Play, applies movement and single block changes to the
-//! in-memory world, broadcasts them to nearby players, sends KeepAlive pings,
-//! and flushes outbound payloads once per connection per tick.
+//! Phase 5: network I/O runs on the async loop, while each world region is
+//! owned by its own simulation thread. Gameplay messages cross into regions
+//! through bounded lock-free queues and broadcasts return through region
+//! outboxes. Every connection is flushed at most once per tick.
 
 use beryllium_core::tick::{MS_PER_TICK, TickRate};
 use beryllium_net::{Connection, TcpListener};
-use beryllium_server::{ServerConfig, WorldState, run_tick};
+use beryllium_server::{RegionCluster, RegionConfig, SPAWN_REGION, ServerConfig, run_sharded_tick};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::time::{MissedTickBehavior, interval};
@@ -56,23 +55,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(addr.parse::<std::net::SocketAddr>()?).await?;
     info!("listening on {}", config.port);
 
-    let mut world = WorldState::new();
+    let cluster = RegionCluster::spawn([SPAWN_REGION], RegionConfig::default());
+    info!(regions = cluster.len(), "region simulation threads started");
+
     let mut connections: HashMap<u64, Connection> = HashMap::new();
     let mut id_counter = ConnectionIdCounter::default();
-
-    let mut accept_interval = interval(Duration::from_millis(10));
-    accept_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let mut tick_interval = interval(Duration::from_millis(MS_PER_TICK));
     tick_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    info!("Beryllium server initialized (Phase 4).");
+    info!("Beryllium server initialized (Phase 5).");
 
     loop {
         tokio::select! {
-            // Accept new connections (polled every 10 ms).
-            _ = accept_interval.tick() => {
-                match listener.accept().await {
+            // Accept connections concurrently with the network tick. `accept`
+            // is cancellation-safe, so the tick branch still runs while no
+            // clients are connecting.
+            accepted = listener.accept() => {
+                match accepted {
                     Ok((stream, peer_addr)) => {
                         if let Err(e) = stream.set_nodelay(true) {
                             warn!(%e, "failed to set nodelay");
@@ -92,10 +92,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     }
                 }
             }
-            // Main simulation tick: poll/dispatch/broadcast/flush once per connection.
+            // Network tick: dispatch, route messages to regions, fan out
+            // broadcasts, send KeepAlive, and flush once per connection.
             _ = tick_interval.tick() => {
                 let now = Instant::now();
-                run_tick(&mut connections, &mut world).await;
+                run_sharded_tick(&mut connections, &cluster).await;
                 let elapsed = now.elapsed();
                 if elapsed > Duration::from_millis(MS_PER_TICK) {
                     warn!(tick_ms = %elapsed.as_millis(), "tick over budget");
@@ -114,6 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         debug!(connection_id = id, "closing connection");
         let _ = conn.shutdown().await;
     }
+    cluster.shutdown();
     info!("server stopped.");
     Ok(())
 }

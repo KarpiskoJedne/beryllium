@@ -3,12 +3,16 @@
 #![warn(rust_2018_idioms)]
 
 pub mod config;
+pub mod region;
 pub mod tick;
 pub mod world;
 
 pub use config::ServerConfig;
-pub use tick::{SPAWN_POSITION, run_tick, within_interest};
-pub use world::WorldState;
+pub use region::{
+    RegionCluster, RegionConfig, RegionEvent, RegionHandle, RegionMessage, RegionMetrics,
+};
+pub use tick::{SPAWN_POSITION, run_sharded_tick, run_tick, within_interest};
+pub use world::{SPAWN_REGION, WorldState};
 
 #[cfg(test)]
 mod tests {
