@@ -1,13 +1,14 @@
 //! Beryllium Minecraft server entry point.
 //!
-//! Phase 5: network I/O runs on the async loop, while each world region is
-//! owned by its own simulation thread. Gameplay messages cross into regions
-//! through bounded lock-free queues and broadcasts return through region
-//! outboxes. Every connection is flushed at most once per tick.
+//! Phase 6: network I/O runs on the async loop, each world region is owned by
+//! its own simulation thread, and chunk persistence runs on dedicated storage
+//! worker threads. Gameplay messages cross region inboxes/outboxes through
+//! bounded lock-free queues; every connection is flushed at most once per tick.
 
 use beryllium_core::tick::{MS_PER_TICK, TickRate};
 use beryllium_net::{Connection, TcpListener};
 use beryllium_server::{RegionCluster, RegionConfig, SPAWN_REGION, ServerConfig, run_sharded_tick};
+use beryllium_storage::{Storage, StorageConfig};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::time::{MissedTickBehavior, interval};
@@ -55,7 +56,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(addr.parse::<std::net::SocketAddr>()?).await?;
     info!("listening on {}", config.port);
 
-    let cluster = RegionCluster::spawn([SPAWN_REGION], RegionConfig::default());
+    let storage = Storage::open(StorageConfig {
+        root: config.world_dir.clone(),
+        format: config.storage_format(),
+        read_workers: config.storage_read_workers,
+        use_io_uring: config.use_io_uring,
+        ..StorageConfig::default()
+    })?;
+    info!(
+        world_dir = %config.world_dir.display(),
+        compression = ?storage.format().compression,
+        io_uring = storage.io_uring_active(),
+        "chunk storage initialized"
+    );
+
+    let storage_handle = storage.handle();
+    let cluster =
+        RegionCluster::spawn_with_storage([SPAWN_REGION], RegionConfig::default(), storage_handle);
     info!(regions = cluster.len(), "region simulation threads started");
 
     let mut connections: HashMap<u64, Connection> = HashMap::new();
@@ -64,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut tick_interval = interval(Duration::from_millis(MS_PER_TICK));
     tick_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    info!("Beryllium server initialized (Phase 5).");
+    info!("Beryllium server initialized (Phase 6).");
 
     loop {
         tokio::select! {
@@ -79,11 +96,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         }
                         let id = id_counter.next();
                         debug!(connection_id = id, peer = %peer_addr, "accepted connection");
-                        let conn = Connection::new(id, stream);
+                        let mut conn = Connection::new(id, stream);
+                        if config.online_mode {
+                            match config.encryption_key {
+                                Some(key) => conn.enable_encryption(key),
+                                None => warn!(
+                                    connection_id = id,
+                                    "online_mode enabled without encryption_key; connection stays unencrypted"
+                                ),
+                            }
+                        }
                         connections.insert(id, conn);
                         info!(
                             connection_id = id,
                             player_count = connections.len(),
+                            encrypted = connections[&id].encryption_enabled(),
                             "player connected"
                         );
                     }
@@ -115,7 +142,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         debug!(connection_id = id, "closing connection");
         let _ = conn.shutdown().await;
     }
+
+    // Snapshot loaded chunks, wait for background writers, then stop regions
+    // and storage workers.
+    if let Err(error) = cluster.flush_storage(Duration::from_secs(10)) {
+        warn!(%error, "failed to flush chunk storage during shutdown");
+    }
     cluster.shutdown();
+    match storage.shutdown() {
+        Ok(()) => info!("chunk storage stopped"),
+        Err(error) => warn!(%error, "chunk storage shutdown reported errors"),
+    }
     info!("server stopped.");
     Ok(())
 }

@@ -23,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bounded MPMC queues for cross-region messages, entity activation range and
   tick spreading, background pathfinding worker pool, per-region TPS metrics,
   and sharded network tick routing (`run_sharded_tick`).
+- Phase 6: custom binary chunk storage (`BRST` descriptor, per-chunk `BRCH`
+  records with None/LZ4/Zstd compression and FNV-1a checksums, copy-on-write
+  temp+rename writes, `BWAL` write-ahead log replay) on dedicated background
+  writer/reader threads with bounded lock-free queues and `io_uring` disk I/O
+  (with standard file I/O fallback), plus asynchronous region chunk save/load
+  orchestration (`RegionCluster::spawn_with_storage`, `flush_storage`).
+- `net`: opt-in AES-128/CFB8 connection encryption (Minecraft CFB8 stream state
+  per direction) over coalesced tick batches; offline mode remains plaintext.
 - `net::Connection` with per-connection bounded queues and zero-allocation hot path.
 - `net::dispatcher` for packet dispatch and session state transitions.
 - `core`: `EntityId`, `BlockPos`, `TickRate`, `Profiler`.

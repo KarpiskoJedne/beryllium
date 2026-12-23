@@ -7,6 +7,7 @@
 //! All socket I/O happens on the tick loop (no background task), keeping the
 //! model simple and allocation-free on the hot path.
 
+use crate::encryption::Cfb8;
 use beryllium_core::PlayerSession;
 use beryllium_protocol::packets::PlayerPositionAndLook;
 use beryllium_protocol::{PacketFrame, read_frame};
@@ -18,6 +19,9 @@ use tracing::{debug, warn};
 
 /// Size of the pre-allocated read buffer reused across reads.
 const READ_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Initial capacity of the per-connection coalesced write buffer.
+const WRITE_BUFFER_SIZE: usize = 8 * 1024;
 
 /// How often to send a KeepAlive packet (2 seconds).
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -31,6 +35,12 @@ pub enum ReadStatus {
     WouldBlock,
     /// Peer closed the connection.
     Eof,
+}
+
+/// Per-direction AES-128/CFB8 states for an encrypted connection.
+struct ConnectionCrypto {
+    decrypt: Cfb8,
+    encrypt: Cfb8,
 }
 
 /// A single player connection, owned by the server tick loop.
@@ -52,6 +62,10 @@ pub struct Connection {
     /// Encoded payloads buffered for this tick, written in one flush.
     /// Payloads are reference-counted `Bytes`, so broadcast fan-out is zero-copy.
     pub pending_outbound: Vec<Bytes>,
+    /// Reusable coalescing buffer for outbound writes (and in-place encryption).
+    write_buf: BytesMut,
+    /// Optional AES-128/CFB8 transport encryption (online mode).
+    crypto: Option<ConnectionCrypto>,
     /// Whether MapChunk has been sent to this client.
     pub chunk_sent: bool,
     /// Last KeepAlive ID sent (used to match responses).
@@ -73,10 +87,34 @@ impl Connection {
             read_buf: BytesMut::with_capacity(READ_BUFFER_SIZE),
             inbound: Vec::with_capacity(16),
             pending_outbound: Vec::with_capacity(16),
+            write_buf: BytesMut::with_capacity(WRITE_BUFFER_SIZE),
+            crypto: None,
             chunk_sent: false,
             last_keepalive_id: 0,
             last_keepalive_time: Instant::now(),
         }
+    }
+
+    /// Enable AES-128/CFB8 encryption for this connection (online mode).
+    ///
+    /// Both directions start with `IV = key`; call before exchanging any
+    /// encrypted frames.
+    pub fn enable_encryption(&mut self, key: [u8; 16]) {
+        self.crypto = Some(ConnectionCrypto {
+            decrypt: Cfb8::with_key(&key),
+            encrypt: Cfb8::with_key(&key),
+        });
+    }
+
+    /// Create a connection with encryption already enabled.
+    pub fn new_encrypted(id: u64, stream: TcpStream, key: [u8; 16]) -> Self {
+        let mut connection = Self::new(id, stream);
+        connection.enable_encryption(key);
+        connection
+    }
+
+    pub fn encryption_enabled(&self) -> bool {
+        self.crypto.is_some()
     }
 
     /// Poll the socket without blocking and decode all complete frames into
@@ -85,9 +123,13 @@ impl Connection {
     /// Using `try_read_buf` keeps the simulation tick non-blocking: a quiet
     /// connection never stalls the tick loop or other players.
     pub fn poll_read_and_decode(&mut self) -> std::io::Result<ReadStatus> {
+        let existing_len = self.read_buf.len();
         match self.stream.try_read_buf(&mut self.read_buf) {
             Ok(0) => Ok(ReadStatus::Eof),
             Ok(n) => {
+                if let Some(crypto) = self.crypto.as_mut() {
+                    crypto.decrypt.decrypt(&mut self.read_buf[existing_len..]);
+                }
                 self.inbound.clear();
                 while let Some(frame) = read_frame(&mut self.read_buf) {
                     self.inbound.push(frame);
@@ -112,17 +154,28 @@ impl Connection {
     }
 
     /// Flush all pending outbound payloads to the socket once per tick.
+    ///
+    /// Payloads are coalesced into the reusable write buffer, encrypted in
+    /// place when encryption is enabled, written once, and flushed once.
     pub async fn flush_outbound(&mut self) -> std::io::Result<()> {
         if self.pending_outbound.is_empty() {
             return Ok(());
         }
+        self.write_buf.clear();
         for payload in self.pending_outbound.drain(..) {
-            self.stream.write_all(&payload[..]).await?;
+            self.write_buf.extend_from_slice(&payload);
         }
+        if let Some(crypto) = self.crypto.as_mut() {
+            crypto.encrypt.encrypt(&mut self.write_buf);
+        }
+        let encrypted = self.crypto.is_some();
+        self.stream.write_all(&self.write_buf).await?;
         self.stream.flush().await?;
         debug!(
             connection_id = self.id,
             capacity = self.pending_outbound.capacity(),
+            bytes = self.write_buf.len(),
+            encrypted,
             "flushed outbound payloads"
         );
         Ok(())

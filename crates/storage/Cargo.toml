@@ -5,5 +5,13 @@ edition = "2024"
 description = "custom binary world storage format (LZ4/Zstd, CoW/WAL, background I/O)"
 
 [dependencies]
+beryllium-core = { path = "../core" }
+beryllium-world = { path = "../world" }
+lz4_flex = { workspace = true }
+zstd = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true }
 
 [dev-dependencies]

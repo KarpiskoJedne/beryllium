@@ -115,14 +115,47 @@ done. Start with immediate setup and vertical-slice (Phases 0–4) tasks.
 
 ## Phase 6 — Custom storage, encryption, io_uring
 
-- [ ] `storage`: custom binary format spec (per-chunk records, LZ4/Zstd, CoW/WAL)
-- [ ] `storage`: async chunk save/load on dedicated background threads
-- [ ] `world`: chunk load/save via storage (simulation never blocks on disk)
-- [ ] `net`: AES/CFB8 encryption for connections (online mode)
-- [ ] `net`: io_uring for disk I/O (and socket I/O if beneficial)
-- [ ] Integration test: world persists across server restart; no TPS hitch on save
-- [ ] Integration test: encrypted connection works when enabled
-- [ ] `cargo test --workspace` green
+- [x] `storage`: custom binary format spec (per-chunk records, LZ4/Zstd, CoW/WAL)
+- [x] `storage`: async chunk save/load on dedicated background threads
+- [x] `world`: chunk load/save via storage (simulation never blocks on disk)
+- [x] `net`: AES/CFB8 encryption for connections (online mode)
+- [x] `net`: io_uring for disk I/O (and socket I/O if beneficial)
+- [x] Integration test: world persists across server restart; no TPS hitch on save
+- [x] Integration test: encrypted connection works when enabled
+- [x] `cargo test --workspace` green
+
+**RAM/allocation impact (Phase 6):**
+- `storage`: `BRST` format descriptor, per-chunk `BRCH` CoW record files under
+  `chunks/r.<rx>.<rz>/c.<cx>.<cz>.brc` (34-byte header + compressed payload,
+  FNV-1a checksum), and an append-only `BWAL` log replayed/truncated on startup.
+  Dedicated writer and reader threads use bounded `BoundedQueue` rings
+  (preallocated at open; default 256 jobs / 512 results), so producers only
+  enqueue and never touch disk. One save snapshot owns ~256 KiB (`Chunk`
+  blocks) until the writer completes it; compression scratch buffers and
+  record buffers are allocated/freed on the writer thread. Loads read at most
+  one bounded record (~525 KiB max) per reader job and return a `Chunk`
+  (~256 KiB). Linux reads/writes use `io_uring::IoUring` with transparent
+  fallback to standard file I/O; records are temp-written, fsynced, renamed,
+  then WAL-truncated for crash safety.
+- `server`/`world`: `RegionShard` adds a fixed `[bool; 64]` dirty mask and at
+  most one snapshot is queued per region tick (round-robin), so saves read
+  the chunk copy on the region thread but compression, checksums and disk I/O
+  stay off it. `RegionCluster::spawn_with_storage` loads the persisted spawn
+  chunk before threads start and runs a lock-free load-router thread for
+  on-demand `LoadChunk` results. `RegionWorld`/`Chunk` layout is unchanged.
+  Explicit save requests/`flush_storage` during shutdown snapshot loaded
+  chunks (a boundary allocation, not per-tick when clean); pooling snapshots
+  and zero-allocation serialization remain Phase 7 tuning.
+- `net`: `Connection` adds a reusable `write_buf` (8 KiB initial capacity per
+  connection) so batched tick writes and CFB8 encryption happen in place with
+  one `write_all`/flush; offline connections keep `crypto = None`. Enabling
+  encryption stores one AES-128 key schedule (~192 B) and a 16-byte CFB8 shift
+  state per direction, reuses the existing read/write buffers, and performs
+  byte-wise CFB8 only over bytes read/written (no per-packet heap allocation).
+  `protocol` was unchanged this phase.
+- Encrypted connections are opt-in (`Connection::enable_encryption` /
+  `new_encrypted`, or `ServerConfig::online_mode` with `encryption_key`);
+  offline mode remains unencrypted.
 
 ## Phase 7 — Scale to 1,500+ players & profiling
 
@@ -141,7 +174,7 @@ done. Start with immediate setup and vertical-slice (Phases 0–4) tasks.
 
 ## Immediate next step
 
-Phase 5 is implemented and tested (SoA entities, object pool, region sharding,
-lock-free queues, activation range, tick spreading, background pathfinding, and
-per-region TPS metrics). Proceed to Phase 6: custom storage, encryption, and
-io_uring on dedicated background threads.
+Phase 6 is implemented and tested (custom binary per-chunk storage with
+LZ4/Zstd, CoW/WAL, background writer/reader workers, io_uring with fallback,
+async region chunk persistence, and opt-in AES-128/CFB8 connection encryption).
+Proceed to Phase 7: scale to 1,500+ players and profiling.

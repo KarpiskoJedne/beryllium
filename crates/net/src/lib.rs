@@ -5,11 +5,13 @@
 pub mod batch;
 pub mod connection;
 pub mod dispatcher;
+pub mod encryption;
 pub mod listener;
 pub mod session;
 
 pub use connection::{Connection, ReadStatus};
 pub use dispatcher::{Broadcast, DispatchResult, dispatch};
+pub use encryption::Cfb8;
 pub use listener::TcpListener;
 pub use session::{Session, SessionState};
 

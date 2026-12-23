@@ -8,12 +8,15 @@
 
 use crate::world::SPAWN_REGION;
 use beryllium_core::queue::BoundedQueue;
+use beryllium_core::region::REGION_SIZE_CHUNKS;
 use beryllium_core::{BlockPos, EntityId, Region};
 use beryllium_entity::{
     EntityFlags, EntityPool, EntitySoA, EntityType, PathRequest, PathResult, PathfindingWorkerPool,
 };
 use beryllium_protocol::packets::BlockChange;
-use beryllium_world::RegionWorld;
+use beryllium_storage::{LoadedChunk, StorageError, StorageHandle};
+use beryllium_world::chunk::{CHUNK_DEPTH, CHUNK_WIDTH};
+use beryllium_world::{Chunk, RegionWorld};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,6 +27,9 @@ use tracing::{debug, warn};
 
 /// Speed applied to an entity when a pathfinding result arrives (blocks/sec).
 const AI_MOVE_SPEED: f64 = 4.0;
+
+/// Number of chunk slots owned by one region (8×8 chunks).
+const REGION_CHUNK_SLOTS: usize = (REGION_SIZE_CHUNKS * REGION_SIZE_CHUNKS) as usize;
 
 /// Shared runtime configuration for a `RegionCluster`.
 #[derive(Debug, Clone, Copy)]
@@ -105,6 +111,23 @@ pub enum RegionMessage {
         y: i32,
         z: i32,
     },
+    /// Snapshot a chunk on the owning region thread and hand it to the
+    /// background storage writer (non-blocking).
+    SaveChunk {
+        chunk_x: i32,
+        chunk_z: i32,
+    },
+    /// Snapshot every loaded chunk owned by this region for background save.
+    SaveAllChunks,
+    /// Request an asynchronous chunk load from the background storage readers.
+    LoadChunk {
+        chunk_x: i32,
+        chunk_z: i32,
+    },
+    /// Insert a decoded chunk delivered by the storage load router.
+    InsertChunk {
+        chunk: Chunk,
+    },
 }
 
 /// Events emitted by a region thread for the network/orchestration layer.
@@ -136,6 +159,11 @@ pub enum RegionEvent {
         target: BlockPos,
         waypoints: usize,
     },
+    /// The region thread handed this chunk snapshot to a storage worker.
+    ChunkSaveQueued {
+        chunk_x: i32,
+        chunk_z: i32,
+    },
 }
 
 /// Lock-free per-region metrics updated by the owning simulation thread.
@@ -148,6 +176,9 @@ pub struct RegionMetrics {
     max_tick_nanos: AtomicU64,
     active_entities: AtomicU64,
     ai_results_applied: AtomicU64,
+    save_requests_processed: AtomicU64,
+    flush_requests_processed: AtomicU64,
+    chunks_queued: AtomicU64,
 }
 
 impl RegionMetrics {
@@ -160,6 +191,9 @@ impl RegionMetrics {
             max_tick_nanos: AtomicU64::new(0),
             active_entities: AtomicU64::new(0),
             ai_results_applied: AtomicU64::new(0),
+            save_requests_processed: AtomicU64::new(0),
+            flush_requests_processed: AtomicU64::new(0),
+            chunks_queued: AtomicU64::new(0),
         }
     }
 
@@ -199,6 +233,21 @@ impl RegionMetrics {
 
     pub fn ai_results_applied(&self) -> u64 {
         self.ai_results_applied.load(Ordering::Relaxed)
+    }
+
+    /// Number of save commands (per-chunk or save-all) popped from the inbox.
+    pub fn save_requests_processed(&self) -> u64 {
+        self.save_requests_processed.load(Ordering::Relaxed)
+    }
+
+    /// Number of save-all commands whose loaded chunks were all snapshotted.
+    pub fn flush_requests_processed(&self) -> u64 {
+        self.flush_requests_processed.load(Ordering::Relaxed)
+    }
+
+    /// Number of chunk snapshots successfully enqueued for background save.
+    pub fn chunks_queued(&self) -> u64 {
+        self.chunks_queued.load(Ordering::Relaxed)
     }
 
     /// Average ticks per second since this region started.
@@ -266,6 +315,8 @@ pub struct RegionCluster {
     handles: HashMap<Region, RegionHandle>,
     ai_pool: Option<Arc<PathfindingWorkerPool>>,
     shutdown: Arc<AtomicBool>,
+    storage: Option<StorageHandle>,
+    storage_router: Option<JoinHandle<()>>,
 }
 
 impl RegionCluster {
@@ -274,10 +325,48 @@ impl RegionCluster {
     where
         I: IntoIterator<Item = Region>,
     {
+        Self::spawn_internal(regions, config, None)
+    }
+
+    /// Spawn one simulation thread per region with asynchronous chunk
+    /// persistence wired to `storage`.
+    ///
+    /// The persisted spawn chunk (0, 0) is loaded before the simulation loop
+    /// starts; all later loads/saves happen on background storage threads so
+    /// region ticks never block on disk.
+    pub fn spawn_with_storage<I>(regions: I, config: RegionConfig, storage: StorageHandle) -> Self
+    where
+        I: IntoIterator<Item = Region>,
+    {
+        Self::spawn_internal(regions, config, Some(storage))
+    }
+
+    fn spawn_internal<I>(regions: I, config: RegionConfig, storage: Option<StorageHandle>) -> Self
+    where
+        I: IntoIterator<Item = Region>,
+    {
         let mut unique = Vec::new();
         for region in regions {
             if !unique.contains(&region) {
                 unique.push(region);
+            }
+        }
+
+        // Startup load happens before any region thread or load router starts,
+        // so the result cannot race with asynchronous load delivery.
+        let mut initial_spawn_chunk = None;
+        if let Some(storage_handle) = storage.as_ref()
+            && unique.contains(&SPAWN_REGION)
+        {
+            match storage_handle.load_chunk_blocking(0, 0) {
+                Ok(Some(chunk)) => initial_spawn_chunk = Some(chunk),
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "failed to load persisted spawn chunk; generating flat chunk"
+                    );
+                }
             }
         }
 
@@ -295,6 +384,11 @@ impl RegionCluster {
             let metrics = Arc::new(RegionMetrics::new());
 
             let entity_id_base = 1_000_000u64 + ((index as u64) << 32);
+            let initial_chunk = if region == SPAWN_REGION {
+                initial_spawn_chunk.take()
+            } else {
+                None
+            };
             let shard = RegionShard::new(
                 region,
                 config,
@@ -304,6 +398,8 @@ impl RegionCluster {
                 ai_results,
                 Arc::clone(&metrics),
                 entity_id_base,
+                initial_chunk,
+                storage.clone(),
             );
 
             let stop = Arc::clone(&shutdown);
@@ -328,10 +424,25 @@ impl RegionCluster {
             );
         }
 
+        let storage_router = storage.as_ref().map(|storage_handle| {
+            let mut inboxes = HashMap::with_capacity(handles.len());
+            for (region, handle) in &handles {
+                inboxes.insert(*region, Arc::clone(&handle.inbox));
+            }
+            let router_storage = storage_handle.clone();
+            let router_shutdown = Arc::clone(&shutdown);
+            thread::Builder::new()
+                .name("beryllium-storage-router".to_string())
+                .spawn(move || storage_router_loop(inboxes, router_storage, router_shutdown))
+                .expect("spawn storage load router thread")
+        });
+
         Self {
             handles,
             ai_pool: Some(ai_pool),
             shutdown,
+            storage,
+            storage_router,
         }
     }
 
@@ -366,6 +477,44 @@ impl RegionCluster {
         self.handles.is_empty()
     }
 
+    /// Storage handle wired into this cluster, if any.
+    pub fn storage_handle(&self) -> Option<&StorageHandle> {
+        self.storage.as_ref()
+    }
+
+    /// Ask every region to snapshot its loaded chunks, wait until region
+    /// threads have queued the snapshots, then flush the storage writer.
+    ///
+    /// Call only from orchestration/shutdown code, never from a tick handler.
+    pub fn flush_storage(&self, timeout: Duration) -> Result<(), StorageError> {
+        let Some(storage) = self.storage.as_ref() else {
+            return Ok(());
+        };
+
+        let mut targets = Vec::with_capacity(self.handles.len());
+        for (region, handle) in &self.handles {
+            let target = handle.metrics().flush_requests_processed() + 1;
+            handle
+                .send(RegionMessage::SaveAllChunks)
+                .map_err(|_| StorageError::QueueFull)?;
+            targets.push((*region, target));
+        }
+
+        let deadline = Instant::now() + timeout;
+        for (region, target) in targets {
+            let Some(handle) = self.handles.get(&region) else {
+                continue;
+            };
+            while handle.metrics().flush_requests_processed() < target {
+                if Instant::now() >= deadline {
+                    return Err(StorageError::Timeout);
+                }
+                thread::sleep(Duration::from_micros(200));
+            }
+        }
+        storage.flush()
+    }
+
     /// Signal all region threads and wait for them to stop.
     pub fn shutdown(mut self) {
         self.shutdown_all();
@@ -377,6 +526,10 @@ impl RegionCluster {
             if let Some(join) = handle.join.take() {
                 let _ = join.join();
             }
+        }
+        if let Some(router) = self.storage_router.take() {
+            router.thread().unpark();
+            let _ = router.join();
         }
         if let Some(pool) = self.ai_pool.take() {
             match Arc::try_unwrap(pool) {
@@ -408,6 +561,14 @@ struct RegionShard {
     spread_ticks: u64,
     tick_dt: f64,
     tick: u64,
+    /// Dirty chunk slots; at most one snapshot is queued per tick.
+    dirty_chunks: [bool; REGION_CHUNK_SLOTS],
+    dirty_cursor: usize,
+    /// Save-all requests waiting for dirty snapshots to drain under queue
+    /// backpressure.
+    pending_flush_requests: u64,
+    /// Non-blocking handle to the background storage workers.
+    storage: Option<StorageHandle>,
 }
 
 impl RegionShard {
@@ -421,10 +582,31 @@ impl RegionShard {
         ai_results: Arc<BoundedQueue<PathResult>>,
         metrics: Arc<RegionMetrics>,
         entity_id_base: u64,
+        initial_chunk: Option<Chunk>,
+        storage: Option<StorageHandle>,
     ) -> Self {
         let mut world = RegionWorld::new(region);
+        let mut dirty_chunks = [false; REGION_CHUNK_SLOTS];
         if region == SPAWN_REGION {
-            world.load_flat_chunk(0, 0, 64, 1);
+            let loaded = match initial_chunk {
+                Some(chunk) => {
+                    if world.insert_chunk(chunk) {
+                        true
+                    } else {
+                        warn!(
+                            region = %region,
+                            "stored spawn chunk did not belong to spawn region; regenerating"
+                        );
+                        false
+                    }
+                }
+                None => false,
+            };
+            if !loaded && world.load_flat_chunk(0, 0, 64, 1) {
+                // Newly generated spawn chunk is persisted by the dirty-save
+                // pass on the next region tick.
+                dirty_chunks[0] = true;
+            }
         }
         let entities = EntitySoA::with_capacity(config.entity_capacity);
         let pool = EntityPool::with_capacity_and_next_id(config.entity_capacity, entity_id_base);
@@ -447,6 +629,10 @@ impl RegionShard {
             spread_ticks,
             tick_dt,
             tick: 0,
+            dirty_chunks,
+            dirty_cursor: 0,
+            pending_flush_requests: 0,
+            storage,
         }
     }
 
@@ -481,6 +667,11 @@ impl RegionShard {
             self.apply_path(result);
         }
 
+        // Snapshot at most one dirty chunk per tick; compression and disk
+        // writes happen on storage worker threads.
+        self.flush_one_dirty_chunk();
+        self.record_flush_progress();
+
         let elapsed_nanos = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.metrics.record_tick(elapsed_nanos, stats.active);
     }
@@ -493,7 +684,11 @@ impl RegionShard {
                 y,
                 block_id,
             } => {
-                if !self.world.load_flat_chunk(chunk_x, chunk_z, y, block_id) {
+                if self.world.load_flat_chunk(chunk_x, chunk_z, y, block_id) {
+                    if let Some(slot) = self.chunk_slot_index(chunk_x, chunk_z) {
+                        self.dirty_chunks[slot] = true;
+                    }
+                } else {
                     debug!(
                         region = %self.region,
                         chunk_x,
@@ -511,6 +706,11 @@ impl RegionShard {
                     .world
                     .apply_block_change(change.x, change.y, change.z, change.block_id)
                 {
+                    let chunk_x = change.x.div_euclid(CHUNK_WIDTH);
+                    let chunk_z = change.z.div_euclid(CHUNK_DEPTH);
+                    if let Some(slot) = self.chunk_slot_index(chunk_x, chunk_z) {
+                        self.dirty_chunks[slot] = true;
+                    }
                     let center = BlockPos::new(change.x, change.y, change.z);
                     if self
                         .outbox
@@ -650,6 +850,202 @@ impl RegionShard {
                     .outbox
                     .try_push(RegionEvent::BlockValue { x, y, z, block_id });
             }
+            RegionMessage::SaveChunk { chunk_x, chunk_z } => {
+                if let Err(error) = self.queue_chunk_save(chunk_x, chunk_z) {
+                    debug!(
+                        region = %self.region,
+                        chunk_x,
+                        chunk_z,
+                        %error,
+                        "chunk snapshot not queued"
+                    );
+                }
+                self.metrics
+                    .save_requests_processed
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            RegionMessage::SaveAllChunks => {
+                let (origin_x, origin_z) = self.region.chunk_origin();
+                let mut all_queued = true;
+                for slot in 0..REGION_CHUNK_SLOTS {
+                    let chunk_x = origin_x + (slot % REGION_SIZE_CHUNKS as usize) as i32;
+                    let chunk_z = origin_z + (slot / REGION_SIZE_CHUNKS as usize) as i32;
+                    if self.world.chunk(chunk_x, chunk_z).is_none() {
+                        continue;
+                    }
+                    if let Err(error) = self.queue_chunk_save(chunk_x, chunk_z) {
+                        debug!(
+                            region = %self.region,
+                            chunk_x,
+                            chunk_z,
+                            %error,
+                            "save-all snapshot not queued; retrying via dirty pass"
+                        );
+                        all_queued = false;
+                        // Mark the unqueued suffix dirty so the regular
+                        // one-snapshot-per-tick pass retries after background
+                        // queue backpressure clears.
+                        for pending_slot in slot..REGION_CHUNK_SLOTS {
+                            let pending_x =
+                                origin_x + (pending_slot % REGION_SIZE_CHUNKS as usize) as i32;
+                            let pending_z =
+                                origin_z + (pending_slot / REGION_SIZE_CHUNKS as usize) as i32;
+                            if self.world.chunk(pending_x, pending_z).is_some() {
+                                self.dirty_chunks[pending_slot] = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if all_queued {
+                    self.metrics
+                        .save_requests_processed
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .flush_requests_processed
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.pending_flush_requests += 1;
+                }
+            }
+            RegionMessage::LoadChunk { chunk_x, chunk_z } => {
+                if let Some(storage) = self.storage.as_ref() {
+                    if let Err(error) = storage.request_load(chunk_x, chunk_z) {
+                        warn!(
+                            region = %self.region,
+                            chunk_x,
+                            chunk_z,
+                            %error,
+                            "background chunk load not queued"
+                        );
+                    }
+                } else {
+                    debug!(
+                        region = %self.region,
+                        "load requested but cluster has no storage attached"
+                    );
+                }
+            }
+            RegionMessage::InsertChunk { chunk } => {
+                let chunk_x = chunk.chunk_x;
+                let chunk_z = chunk.chunk_z;
+                if let Some(slot) = self.chunk_slot_index(chunk_x, chunk_z) {
+                    if self.world.chunk(chunk_x, chunk_z).is_some() {
+                        // Never let a delayed background load clobber a chunk
+                        // that is already resident (and possibly modified).
+                        debug!(
+                            region = %self.region,
+                            chunk_x,
+                            chunk_z,
+                            "loaded chunk arrived for resident slot; keeping current chunk"
+                        );
+                    } else if self.world.insert_chunk(chunk) {
+                        self.dirty_chunks[slot] = false;
+                        debug!(
+                            region = %self.region,
+                            chunk_x,
+                            chunk_z,
+                            loaded_chunks = self.world.loaded_chunks(),
+                            "loaded chunk inserted from storage"
+                        );
+                    }
+                } else {
+                    warn!(
+                        region = %self.region,
+                        chunk_x,
+                        chunk_z,
+                        "storage router delivered a chunk outside this region"
+                    );
+                }
+            }
+        }
+    }
+
+    fn chunk_slot_index(&self, chunk_x: i32, chunk_z: i32) -> Option<usize> {
+        if !self.region.contains_chunk(chunk_x, chunk_z) {
+            return None;
+        }
+        let (origin_x, origin_z) = self.region.chunk_origin();
+        let local_x = chunk_x - origin_x;
+        let local_z = chunk_z - origin_z;
+        Some((local_z * REGION_SIZE_CHUNKS + local_x) as usize)
+    }
+
+    /// Complete deferred save-all requests once every dirty snapshot has been
+    /// enqueued (or dropped after a non-recoverable enqueue error).
+    fn record_flush_progress(&mut self) {
+        if self.pending_flush_requests == 0 || self.dirty_chunks.iter().any(|&dirty| dirty) {
+            return;
+        }
+        let completed = self.pending_flush_requests;
+        self.pending_flush_requests = 0;
+        self.metrics
+            .save_requests_processed
+            .fetch_add(completed, Ordering::Relaxed);
+        self.metrics
+            .flush_requests_processed
+            .fetch_add(completed, Ordering::Relaxed);
+    }
+
+    /// Snapshot one loaded chunk and enqueue it for background save.
+    fn queue_chunk_save(&mut self, chunk_x: i32, chunk_z: i32) -> Result<(), StorageError> {
+        let Some(storage) = self.storage.as_ref() else {
+            return Ok(());
+        };
+        let Some(chunk) = self.world.chunk(chunk_x, chunk_z).cloned() else {
+            if let Some(slot) = self.chunk_slot_index(chunk_x, chunk_z) {
+                self.dirty_chunks[slot] = false;
+            }
+            return Ok(());
+        };
+        let result = storage.save_chunk(chunk);
+        if result.is_ok() {
+            if let Some(slot) = self.chunk_slot_index(chunk_x, chunk_z) {
+                self.dirty_chunks[slot] = false;
+            }
+            self.metrics.chunks_queued.fetch_add(1, Ordering::Relaxed);
+            let _ = self
+                .outbox
+                .try_push(RegionEvent::ChunkSaveQueued { chunk_x, chunk_z });
+        }
+        result.map(|_| ())
+    }
+
+    /// Queue at most one dirty chunk per tick, round-robin across slots.
+    fn flush_one_dirty_chunk(&mut self) {
+        if self.storage.is_none() || !self.dirty_chunks.iter().any(|&dirty| dirty) {
+            return;
+        }
+        let (origin_x, origin_z) = self.region.chunk_origin();
+        for offset in 0..REGION_CHUNK_SLOTS {
+            let slot = (self.dirty_cursor + offset) % REGION_CHUNK_SLOTS;
+            if !self.dirty_chunks[slot] {
+                continue;
+            }
+            let local_x = (slot % REGION_SIZE_CHUNKS as usize) as i32;
+            let local_z = (slot / REGION_SIZE_CHUNKS as usize) as i32;
+            let chunk_x = origin_x + local_x;
+            let chunk_z = origin_z + local_z;
+            match self.queue_chunk_save(chunk_x, chunk_z) {
+                Ok(()) => {
+                    self.dirty_cursor = (slot + 1) % REGION_CHUNK_SLOTS;
+                }
+                Err(StorageError::QueueFull) => {
+                    self.dirty_cursor = slot;
+                }
+                Err(error) => {
+                    warn!(
+                        region = %self.region,
+                        chunk_x,
+                        chunk_z,
+                        %error,
+                        "background save enqueue failed; clearing dirty flag"
+                    );
+                    self.dirty_chunks[slot] = false;
+                    self.dirty_cursor = (slot + 1) % REGION_CHUNK_SLOTS;
+                }
+            }
+            break;
         }
     }
 
@@ -707,6 +1103,73 @@ fn region_thread_loop(mut shard: RegionShard, shutdown: Arc<AtomicBool>, config:
         } else {
             // Fell behind; skip missed ticks to avoid a catch-up spiral.
             next_tick = now;
+        }
+    }
+}
+
+/// Route completed background chunk loads to their owning region inbox.
+fn storage_router_loop(
+    inboxes: HashMap<Region, Arc<BoundedQueue<RegionMessage>>>,
+    storage: StorageHandle,
+    shutdown: Arc<AtomicBool>,
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        let mut did_work = false;
+        while let Some(loaded) = storage.try_recv_loaded() {
+            did_work = true;
+            route_loaded_chunk(&inboxes, loaded);
+        }
+        if !did_work {
+            thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+}
+
+fn route_loaded_chunk(
+    inboxes: &HashMap<Region, Arc<BoundedQueue<RegionMessage>>>,
+    loaded: LoadedChunk,
+) {
+    let LoadedChunk {
+        request_id,
+        chunk_x,
+        chunk_z,
+        result,
+    } = loaded;
+    match result {
+        Ok(Some(chunk)) => {
+            let region = Region::from_chunk(chunk_x, chunk_z);
+            let Some(inbox) = inboxes.get(&region) else {
+                debug!(
+                    request_id,
+                    chunk_x,
+                    chunk_z,
+                    %region,
+                    "loaded chunk has no owning region; dropping"
+                );
+                return;
+            };
+            match inbox.try_push(RegionMessage::InsertChunk { chunk }) {
+                Ok(()) => debug!(request_id, chunk_x, chunk_z, %region, "routed loaded chunk"),
+                Err(_) => warn!(
+                    request_id,
+                    chunk_x,
+                    chunk_z,
+                    %region,
+                    "region inbox full; dropping loaded chunk"
+                ),
+            }
+        }
+        Ok(None) => {
+            debug!(
+                request_id,
+                chunk_x, chunk_z, "requested chunk is not present in storage"
+            );
+        }
+        Err(error) => {
+            warn!(
+                request_id,
+                chunk_x, chunk_z, %error, "background chunk load failed"
+            );
         }
     }
 }

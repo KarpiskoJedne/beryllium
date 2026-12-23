@@ -23,8 +23,14 @@ tracing-subscriber = { version = "0.3", default-features = false }
 # Protocol
 bytes = "1"
 
-# Network
+# Network / crypto
 tokio = { version = "1", features = ["full"] }
+aes = "0.9"
+
+# Storage / compression / io_uring
+lz4_flex = "0.14"
+zstd = { version = "0.14", default-features = false }
+io-uring = "0.7"
 
 [profile.release]
 opt-level = 3

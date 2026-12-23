@@ -7,6 +7,9 @@ pub mod region;
 pub mod tick;
 pub mod world;
 
+pub use beryllium_storage::{
+    Compression, Storage, StorageConfig, StorageError, StorageFormat, StorageHandle,
+};
 pub use config::ServerConfig;
 pub use region::{
     RegionCluster, RegionConfig, RegionEvent, RegionHandle, RegionMessage, RegionMetrics,

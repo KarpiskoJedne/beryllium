@@ -9,6 +9,7 @@ beryllium-core = { path = "../core" }
 beryllium-entity = { path = "../entity" }
 beryllium-net = { path = "../net" }
 beryllium-protocol = { path = "../protocol" }
+beryllium-storage = { path = "../storage" }
 beryllium-world = { path = "../world" }
 bytes = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
