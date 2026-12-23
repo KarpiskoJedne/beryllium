@@ -58,6 +58,13 @@ impl Chunk {
         Some(self.blocks[idx])
     }
 
+    /// Approximate heap bytes owned by this chunk (block array + palette).
+    pub fn heap_bytes(&self) -> u64 {
+        let blocks = (self.blocks.capacity() * std::mem::size_of::<i32>()) as u64;
+        let palette = (self.palette.states.capacity() * std::mem::size_of::<i32>()) as u64;
+        blocks.saturating_add(palette)
+    }
+
     /// Convert a world BlockPos to chunk-local coordinates.
     pub fn to_local(pos: BlockPos, chunk_x: i32, chunk_z: i32) -> (i32, i32, i32) {
         let lx = pos.x - chunk_x * CHUNK_WIDTH;

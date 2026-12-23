@@ -13,6 +13,11 @@ pub mod tick;
 
 pub use ids::EntityId;
 pub use math::BlockPos;
+pub use profiler::{CountingAllocator, ProfileSummary, Profiler, TickSnapshot};
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
 pub use queue::BoundedQueue;
 pub use region::Region;
 pub use session::PlayerSession;

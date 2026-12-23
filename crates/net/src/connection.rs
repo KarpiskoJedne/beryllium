@@ -7,6 +7,7 @@
 //! All socket I/O happens on the tick loop (no background task), keeping the
 //! model simple and allocation-free on the hot path.
 
+use crate::batch::{OUTBOUND_BATCH_CAPACITY, WRITE_BUFFER_INITIAL_CAPACITY};
 use crate::encryption::Cfb8;
 use beryllium_core::PlayerSession;
 use beryllium_protocol::packets::PlayerPositionAndLook;
@@ -19,9 +20,6 @@ use tracing::{debug, warn};
 
 /// Size of the pre-allocated read buffer reused across reads.
 const READ_BUFFER_SIZE: usize = 64 * 1024;
-
-/// Initial capacity of the per-connection coalesced write buffer.
-const WRITE_BUFFER_SIZE: usize = 8 * 1024;
 
 /// How often to send a KeepAlive packet (2 seconds).
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -86,8 +84,8 @@ impl Connection {
             stream,
             read_buf: BytesMut::with_capacity(READ_BUFFER_SIZE),
             inbound: Vec::with_capacity(16),
-            pending_outbound: Vec::with_capacity(16),
-            write_buf: BytesMut::with_capacity(WRITE_BUFFER_SIZE),
+            pending_outbound: Vec::with_capacity(OUTBOUND_BATCH_CAPACITY),
+            write_buf: BytesMut::with_capacity(WRITE_BUFFER_INITIAL_CAPACITY),
             crypto: None,
             chunk_sent: false,
             last_keepalive_id: 0,
@@ -153,15 +151,33 @@ impl Connection {
         self.pending_outbound.push(payload);
     }
 
+    /// Number of coalesced payloads waiting for this tick's flush.
+    pub fn pending_outbound_len(&self) -> usize {
+        self.pending_outbound.len()
+    }
+
+    /// Allocated capacity of the reusable coalescing write buffer.
+    pub fn write_buffer_capacity(&self) -> usize {
+        self.write_buf.capacity()
+    }
+
     /// Flush all pending outbound payloads to the socket once per tick.
     ///
     /// Payloads are coalesced into the reusable write buffer, encrypted in
-    /// place when encryption is enabled, written once, and flushed once.
+    /// place when encryption is enabled, written once, and flushed once. The
+    /// buffer is reserved to the exact batch size up front so a large join or
+    /// movement burst causes at most one growth and subsequent ticks reuse the
+    /// retained capacity.
     pub async fn flush_outbound(&mut self) -> std::io::Result<()> {
         if self.pending_outbound.is_empty() {
             return Ok(());
         }
+        let total_bytes: usize = self.pending_outbound.iter().map(Bytes::len).sum();
         self.write_buf.clear();
+        if self.write_buf.capacity() < total_bytes {
+            self.write_buf
+                .reserve(total_bytes - self.write_buf.capacity());
+        }
         for payload in self.pending_outbound.drain(..) {
             self.write_buf.extend_from_slice(&payload);
         }

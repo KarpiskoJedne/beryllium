@@ -44,6 +44,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Python load-testing tools under `tools/`.
 - Professional repository files: LICENSE, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY,
   CHANGELOG, Makefile, .pre-commit-config.yaml.
+- Phase 7: per-region tick profiler in `core` (`Profiler`, `TickSnapshot`, `ProfileSummary`) with fixed-capacity rolling sample ring, allocation-free `record`, rolling p95/p99 tick percentiles, and optional `CountingAllocator` for per-thread allocation sampling.
+- Phase 7: view-distance culling + hard loaded-chunk cap with LRU eviction in `RegionWorld`/`RegionShard`; chunks outside tracked players' view distance are saved and unloaded, and resident chunks are evicted LRU-first when over `max_loaded_chunks`.
+- Phase 7: `RegionConfig` gains `max_loaded_chunks`, `view_distance_chunks`, and `mob_spawn_cap`; per-region mob spawns are rejected once the mob cap is reached (`mob_spawn_rejections` metric).
+- Phase 7: `RegionMetrics` now reports p95/p99 tick nanos, cumulative/average alloc bytes, estimated RAM bytes, loaded chunk count, evictions, and mob-spawn rejections; one structured `beryllium::profile` trace line per region every ~1 s.
+- Phase 7: tunable outbound batching — `OUTBOUND_BATCH_CAPACITY` (32) and `WRITE_BUFFER_INITIAL_CAPACITY` (16 KiB) per connection; `flush_outbound` reserves exact batch size so steady-state flushes reuse retained capacity.
+- Phase 7: `run_sharded_tick_with_scratch` uses caller-retained scratch buffers to remove transient per-tick allocations from the network loop.
+- Phase 7: `ServerConfig::from_env` / `from_env_checked` parse `BERYLLIUM_*` environment variables for Docker/Kubernetes deployments; `main.rs` enforces `max_players` connection gating and logs final per-region profile on shutdown.
+- Phase 7: `tools/loadtest/loadtest.py` rewritten as a full status/login/play bot suite (offline login, movement at configurable Hz, KeepAlive responses, deterministic bot placement, JSON output, live progress).
+- Phase 7: `tools/benchmark.py` benchmark runner that spawns a release server per player count, drives the load bots, samples server RSS, parses `beryllium::profile` tracing for TPS/p99/RAM/allocations, and writes JSON summaries.
+- `RegionWorld::ram_bytes` and `Chunk::heap_bytes` approximate resident chunk memory for profiling.
+- `EntitySoA::count_type`, `ram_bytes`, and player-always-active activation culling.
+- Docker multi-stage build now creates writable `/beryllium/world` and `/beryllium/config` owned by the `beryllium` user; `docker-compose.yml` environment variables map to `BERYLLIUM_*` config.
+- GitHub Actions: repaired `docker.yml` (valid `raw` nightly tag instead of invalid `type=nightly`), enhanced `release.yml` with tagged releases, nightly release publishing (`nightly` tag), and release artifact uploads.
 
 ### Changed
 - None yet

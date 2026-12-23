@@ -5,15 +5,23 @@
 //! worker threads. Gameplay messages cross region inboxes/outboxes through
 //! bounded lock-free queues; every connection is flushed at most once per tick.
 
+use beryllium_core::CountingAllocator;
 use beryllium_core::tick::{MS_PER_TICK, TickRate};
 use beryllium_net::{Connection, TcpListener};
-use beryllium_server::{RegionCluster, RegionConfig, SPAWN_REGION, ServerConfig, run_sharded_tick};
+use beryllium_server::{
+    NetworkTickScratch, RegionCluster, RegionConfig, SPAWN_REGION, ServerConfig,
+    run_sharded_tick_with_scratch,
+};
 use beryllium_storage::{Storage, StorageConfig};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+/// Counts allocations for per-region profiler snapshots.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
 
 /// Next connection id counter.
 #[derive(Default)]
@@ -40,7 +48,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let config = ServerConfig::default();
+    let (config, config_warnings) = ServerConfig::from_env_checked();
+    for warning in config_warnings {
+        warn!(%warning, "invalid server configuration environment variable");
+    }
     let tick_rate = TickRate::default();
 
     info!(
@@ -71,17 +82,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     let storage_handle = storage.handle();
-    let cluster =
-        RegionCluster::spawn_with_storage([SPAWN_REGION], RegionConfig::default(), storage_handle);
+    let region_config = RegionConfig {
+        view_distance_chunks: i32::from(config.view_distance),
+        ..RegionConfig::default()
+    };
+    let cluster = RegionCluster::spawn_with_storage([SPAWN_REGION], region_config, storage_handle);
     info!(regions = cluster.len(), "region simulation threads started");
 
     let mut connections: HashMap<u64, Connection> = HashMap::new();
     let mut id_counter = ConnectionIdCounter::default();
+    let mut tick_scratch = NetworkTickScratch::default();
 
     let mut tick_interval = interval(Duration::from_millis(MS_PER_TICK));
     tick_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    info!("Beryllium server initialized (Phase 6).");
+    info!("Beryllium server initialized (Phase 7).");
 
     loop {
         tokio::select! {
@@ -91,6 +106,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
+                        if connections.len() >= config.max_players as usize {
+                            warn!(
+                                peer = %peer_addr,
+                                player_count = connections.len(),
+                                max_players = config.max_players,
+                                "max players reached; rejecting connection"
+                            );
+                            drop(stream);
+                            continue;
+                        }
                         if let Err(e) = stream.set_nodelay(true) {
                             warn!(%e, "failed to set nodelay");
                         }
@@ -123,7 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // broadcasts, send KeepAlive, and flush once per connection.
             _ = tick_interval.tick() => {
                 let now = Instant::now();
-                run_sharded_tick(&mut connections, &cluster).await;
+                run_sharded_tick_with_scratch(&mut connections, &cluster, &mut tick_scratch).await;
                 let elapsed = now.elapsed();
                 if elapsed > Duration::from_millis(MS_PER_TICK) {
                     warn!(tick_ms = %elapsed.as_millis(), "tick over budget");
@@ -141,6 +166,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for (id, mut conn) in connections.drain() {
         debug!(connection_id = id, "closing connection");
         let _ = conn.shutdown().await;
+    }
+
+    for region in cluster.regions() {
+        if let Some(metrics) = cluster.metrics(region) {
+            info!(
+                target: "beryllium::profile",
+                region_x = region.x,
+                region_z = region.z,
+                tps = metrics.tps(),
+                p99_ms = metrics.p99_tick_nanos() as f64 / 1_000_000.0,
+                avg_alloc_bytes_tick = metrics.avg_alloc_bytes(),
+                ram_bytes = metrics.ram_bytes(),
+                loaded_chunks = metrics.loaded_chunks(),
+                chunks_evicted = metrics.chunks_evicted(),
+                "region profile final"
+            );
+        }
     }
 
     // Snapshot loaded chunks, wait for background writers, then stop regions

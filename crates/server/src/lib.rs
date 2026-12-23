@@ -14,7 +14,10 @@ pub use config::ServerConfig;
 pub use region::{
     RegionCluster, RegionConfig, RegionEvent, RegionHandle, RegionMessage, RegionMetrics,
 };
-pub use tick::{SPAWN_POSITION, run_sharded_tick, run_tick, within_interest};
+pub use tick::{
+    NetworkTickScratch, SPAWN_POSITION, run_sharded_tick, run_sharded_tick_with_scratch, run_tick,
+    within_interest,
+};
 pub use world::{SPAWN_REGION, WorldState};
 
 #[cfg(test)]

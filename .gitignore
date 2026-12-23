@@ -25,6 +25,10 @@ rustc-ice-*.txt
 # Environment and secrets
 .env
 
+# Python
+__pycache__/
+*.pyc
+
 # Server jars (reference implementations)
 *.jar
 

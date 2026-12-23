@@ -56,6 +56,11 @@ impl Region {
     pub const fn chunk_origin(self) -> (i32, i32) {
         (self.x * REGION_SIZE_CHUNKS, self.z * REGION_SIZE_CHUNKS)
     }
+
+    /// Stable pack of the region grid coordinates for profiler snapshots.
+    pub const fn packed_id(self) -> u64 {
+        ((self.x as u32 as u64) << 32) | (self.z as u32 as u64)
+    }
 }
 
 impl std::fmt::Display for Region {
@@ -87,6 +92,19 @@ mod tests {
         );
         assert!(Region::new(0, 0).contains_block(pos));
         assert!(!Region::new(0, 0).contains_block(BlockPos::new(128, 64, 0)));
+    }
+
+    #[test]
+    fn packed_region_id_is_unique_for_signed_grid() {
+        assert_ne!(Region::new(0, 0).packed_id(), Region::new(1, 0).packed_id());
+        assert_ne!(
+            Region::new(-1, 0).packed_id(),
+            Region::new(0, -1).packed_id()
+        );
+        assert_eq!(
+            Region::new(-1, 2).packed_id(),
+            Region::new(-1, 2).packed_id()
+        );
     }
 
     #[test]

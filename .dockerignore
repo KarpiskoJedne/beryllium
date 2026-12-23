@@ -6,7 +6,6 @@
 target/
 **/*.rs.bk
 **/*.rs.bak
-Cargo.lock
 
 # IDE
 .idea/

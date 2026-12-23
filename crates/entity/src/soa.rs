@@ -190,6 +190,41 @@ impl EntitySoA {
         self.slot_by_id.get(&id).copied()
     }
 
+    /// Count active entities of a given type without allocating.
+    pub fn count_type(&self, kind: EntityType) -> usize {
+        let mut count = 0;
+        for slot in 0..self.ids.len() {
+            if self.active[slot] && self.types[slot] == kind {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Approximate heap bytes owned by the SoA component vectors.
+    ///
+    /// Iterates no entity data: only capacities and fixed element sizes are
+    /// summed, so this is safe to sample from the region tick profiler.
+    pub fn ram_bytes(&self) -> u64 {
+        let bytes = |capacity: usize, element: usize| (capacity * element) as u64;
+        let fixed = bytes(self.ids.capacity(), std::mem::size_of::<EntityId>())
+            + bytes(self.types.capacity(), std::mem::size_of::<EntityType>())
+            + bytes(self.flags.capacity(), std::mem::size_of::<EntityFlags>())
+            + bytes(self.active.capacity(), std::mem::size_of::<bool>())
+            + bytes(self.free_slots.capacity(), std::mem::size_of::<usize>())
+            + bytes(self.position.x.capacity(), std::mem::size_of::<f64>())
+            + bytes(self.position.y.capacity(), std::mem::size_of::<f64>())
+            + bytes(self.position.z.capacity(), std::mem::size_of::<f64>())
+            + bytes(self.velocity.vx.capacity(), std::mem::size_of::<f64>())
+            + bytes(self.velocity.vy.capacity(), std::mem::size_of::<f64>())
+            + bytes(self.velocity.vz.capacity(), std::mem::size_of::<f64>());
+        // `slot_by_id` stores capacity entries; HashMap overhead is estimated
+        // at 2× (key + value) per bucket slot for profiling purposes.
+        let map_entry = std::mem::size_of::<EntityId>() + std::mem::size_of::<usize>();
+        let map = bytes(self.slot_by_id.capacity(), map_entry * 2);
+        fixed.saturating_add(map)
+    }
+
     pub fn position_at(&self, slot: usize) -> Option<[f64; 3]> {
         if slot >= self.ids.len() || !self.active[slot] {
             return None;
@@ -353,15 +388,19 @@ impl EntitySoA {
             if !self.active[slot] {
                 continue;
             }
-            let x = self.position.x[slot];
-            let y = self.position.y[slot];
-            let z = self.position.z[slot];
-            let near = player_positions.iter().any(|player| {
-                let dx = player[0] - x;
-                let dy = player[1] - y;
-                let dz = player[2] - z;
-                dx * dx + dy * dy + dz * dz <= range_sq
-            });
+            // Players are observers: always active without scanning the
+            // player list (keeps activation O(entities) at 1,500+ players).
+            let near = self.types[slot] == EntityType::Player || {
+                let x = self.position.x[slot];
+                let y = self.position.y[slot];
+                let z = self.position.z[slot];
+                player_positions.iter().any(|player| {
+                    let dx = player[0] - x;
+                    let dy = player[1] - y;
+                    let dz = player[2] - z;
+                    dx * dx + dy * dy + dz * dz <= range_sq
+                })
+            };
             let mut flags = self.flags[slot];
             if near {
                 flags.insert(EntityFlags::IN_ACTIVATION_RANGE);

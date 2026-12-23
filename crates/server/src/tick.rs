@@ -21,10 +21,23 @@ const BLOCKS_PER_CHUNK: f64 = 16.0;
 const DEFAULT_VIEW_DISTANCE: u8 = 10;
 
 /// A serialized broadcast waiting for interest-based fan-out.
+#[derive(Debug)]
 struct PendingBroadcast {
     payload: Bytes,
     center: BlockPos,
     sender_id: u64,
+}
+
+/// Reusable per-loop scratch buffers for the sharded network tick.
+///
+/// Keeping these vectors alive across ticks removes the transient
+/// `to_close`/`pending`/`joined` allocations from the steady-state network
+/// loop; capacities grow to the observed player count once and are retained.
+#[derive(Debug, Default)]
+pub struct NetworkTickScratch {
+    to_close: Vec<u64>,
+    pending: Vec<PendingBroadcast>,
+    joined: Vec<u64>,
 }
 
 /// Returns `true` when `observer` is close enough to `center` under its view
@@ -263,9 +276,25 @@ pub async fn run_tick(connections: &mut HashMap<u64, Connection>, world: &mut Wo
 /// lock-free messages to the owning region thread; block-change broadcasts
 /// come back through the region outbox and are fanned out to nearby players.
 pub async fn run_sharded_tick(connections: &mut HashMap<u64, Connection>, cluster: &RegionCluster) {
-    let mut to_close: Vec<u64> = Vec::new();
-    let mut pending: Vec<PendingBroadcast> = Vec::new();
-    let mut joined: Vec<u64> = Vec::new();
+    let mut scratch = NetworkTickScratch::default();
+    run_sharded_tick_with_scratch(connections, cluster, &mut scratch).await;
+}
+
+/// Sharded network tick using caller-owned scratch buffers (zero per-tick
+/// scratch allocation after warm-up).
+pub async fn run_sharded_tick_with_scratch(
+    connections: &mut HashMap<u64, Connection>,
+    cluster: &RegionCluster,
+    scratch: &mut NetworkTickScratch,
+) {
+    let NetworkTickScratch {
+        to_close,
+        pending,
+        joined,
+    } = scratch;
+    to_close.clear();
+    pending.clear();
+    joined.clear();
 
     // ── Pass 1: poll sockets, decode, dispatch ──
     for (id, conn) in connections.iter_mut() {
@@ -470,7 +499,7 @@ pub async fn run_sharded_tick(connections: &mut HashMap<u64, Connection>, cluste
     }
 
     // ── Pass 1.5: sync new joiners with nearby players ──
-    for &joined_id in &joined {
+    for &joined_id in joined.iter() {
         let Some(joined_conn) = connections.get(&joined_id) else {
             continue;
         };
@@ -518,7 +547,7 @@ pub async fn run_sharded_tick(connections: &mut HashMap<u64, Connection>, cluste
     }
 
     // ── Pass 2: interest-based fan-out ──
-    for broadcast in &pending {
+    for broadcast in pending.iter() {
         for (id, conn) in connections.iter_mut() {
             if *id == broadcast.sender_id || conn.session != SessionState::Play {
                 continue;
@@ -557,7 +586,7 @@ pub async fn run_sharded_tick(connections: &mut HashMap<u64, Connection>, cluste
     }
 
     // ── Pass 4: drop closed connections and remove region entities ──
-    for id in to_close {
+    for &id in to_close.iter() {
         if let Some(conn) = connections.remove(&id)
             && let Some(position) = conn.position
         {

@@ -41,7 +41,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd -r beryllium && useradd -r -g beryllium -d /beryllium beryllium
+    && groupadd -r beryllium && useradd -r -g beryllium -d /beryllium beryllium \
+    && mkdir -p /beryllium/world /beryllium/config \
+    && chown -R beryllium:beryllium /beryllium
 
 # Copy the built binary from the builder stage
 COPY --from=builder /beryllium/target/release/beryllium /usr/local/bin/beryllium

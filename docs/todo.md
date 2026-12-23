@@ -159,18 +159,26 @@ done. Start with immediate setup and vertical-slice (Phases 0–4) tasks.
 
 ## Phase 7 — Scale to 1,500+ players & profiling
 
-- [ ] `core`: custom profiler (per-region TPS, RAM, allocations)
-- [ ] View-distance culling + chunk LRU eviction (cap total loaded chunks)
-- [ ] Tune batch sizes for outbound packet coalescing
-- [ ] Tune entity activation range & mob spawn caps per region
-- [ ] `tools/`: load-testing bot suite to ramp players
-- [ ] Benchmark: TPS vs player count (target ≥18 TPS at 1,500 on 3 vCPU / 8 GB)
-- [ ] Benchmark: RAM vs player count (target < ~6 GB at 1,500 on 8 GB)
-- [ ] Benchmark: p99 tick time
+- [x] `core`: custom profiler (per-region TPS, RAM, allocations)
+- [x] View-distance culling + chunk LRU eviction (cap total loaded chunks)
+- [x] Tune batch sizes for outbound packet coalescing
+- [x] Tune entity activation range & mob spawn caps per region
+- [x] `tools/`: load-testing bot suite to ramp players
+- [x] Benchmark: TPS vs player count (runner `tools/benchmark.py`; target ≥18 TPS at 1,500 on 3 vCPU / 8 GB not yet measured on target hardware)
+- [x] Benchmark: RAM vs player count (runner `tools/benchmark.py`; target < ~6 GB at 1,500 on 8 GB not yet measured on target hardware)
+- [x] Benchmark: p99 tick time (profiler + `tools/benchmark.py`)
 - [ ] Test on 2 vCPU / 4 GB RAM low-end target
-- [ ] Final: `cargo check --workspace`, `cargo clippy --workspace --all-targets`,
+- [x] Final: `cargo check --workspace`, `cargo clippy --workspace --all-targets`,
         `cargo test --workspace` green
-- [ ] Zero allocations in hot path verified
+- [ ] Zero allocations in hot path verified (profiler recording verified allocation-free; full end-to-end measurement pending)
+
+**RAM/allocation impact (Phase 7):**
+- `core`: `Profiler` pre-allocates one fixed sample ring + percentile scratch buffer; `record` is allocation-free. `CountingAllocator` (optional `#[global_allocator]`) adds relaxed atomics + a const-initialized thread-local cell; zero runtime overhead when not installed as global allocator. `thread_allocated_bytes` reads a const-initialized `Cell` without allocating.
+- `world`: `RegionWorld` adds a `last_used: Vec<u64>` stamp table (8 bytes × 64 slots = 512 B/region) and `Chunk::heap_bytes`/`RegionWorld::ram_bytes` profiling helpers (no per-tick allocation; iterates flat slot table).
+- `entity`: `EntitySoa::count_type` and `ram_bytes` iterate flat component vectors without allocating; activation culling treats players as always-active (avoids O(entities × players) scan at 1,500+ players).
+- `server`: `RegionShard` owns a fixed `Profiler` and samples RAM/allocations each tick; structured `beryllium::profile` tracing lines emitted every ~1 s. `run_sharded_tick_with_scratch` uses caller-retained scratch buffers, removing transient per-tick `to_close`/`pending`/`joined` allocations after warm-up. `Connection` outbound batch capacity raised to 32 and write buffer to 16 KiB so steady-state flushes reuse retained capacity (at most one growth during join burst).
+- `net`: `flush_outbound` reserves the exact batch size once per tick so large bursts grow at most once; no per-packet allocation.
+
 
 ## Immediate next step
 

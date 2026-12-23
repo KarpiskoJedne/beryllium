@@ -7,6 +7,9 @@
 //! There are no global locks and no shared mutable world.
 
 use crate::world::SPAWN_REGION;
+use beryllium_core::profiler::{
+    ProfileSummary, Profiler, TickSnapshot, thread_allocated_bytes, thread_allocated_since,
+};
 use beryllium_core::queue::BoundedQueue;
 use beryllium_core::region::REGION_SIZE_CHUNKS;
 use beryllium_core::{BlockPos, EntityId, Region};
@@ -23,13 +26,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// Speed applied to an entity when a pathfinding result arrives (blocks/sec).
 const AI_MOVE_SPEED: f64 = 4.0;
 
 /// Number of chunk slots owned by one region (8×8 chunks).
 const REGION_CHUNK_SLOTS: usize = (REGION_SIZE_CHUNKS * REGION_SIZE_CHUNKS) as usize;
+
+/// Extra chunk ring kept loaded around the configured view distance before
+/// view-distance culling considers a chunk evictable (hysteresis for players
+/// moving across chunk borders).
+const VIEW_EVICTION_MARGIN_CHUNKS: i32 = 1;
+
+/// Number of region ticks between profiler percentile refreshes, metric
+/// publication and one structured `beryllium::profile` trace line (~1 s at
+/// 20 TPS). Recording itself happens every tick without allocating.
+const PROFILE_PUBLISH_INTERVAL_TICKS: u64 = 20;
 
 /// Shared runtime configuration for a `RegionCluster`.
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +61,14 @@ pub struct RegionConfig {
     pub entity_capacity: usize,
     /// Number of shared background pathfinding workers.
     pub ai_workers: usize,
+    /// Hard cap on resident chunks per region (enforced with LRU eviction;
+    /// clamped to the region's 64 chunk slots).
+    pub max_loaded_chunks: usize,
+    /// Chunks within this radius of a tracked player are protected from
+    /// view-distance culling and deprioritized for LRU eviction.
+    pub view_distance_chunks: i32,
+    /// Maximum active `EntityType::Mob` entities in this region.
+    pub mob_spawn_cap: usize,
 }
 
 impl Default for RegionConfig {
@@ -56,10 +77,13 @@ impl Default for RegionConfig {
             tick_interval: Duration::from_millis(50),
             activation_range: 64.0,
             spread_ticks: 4,
-            inbox_capacity: 1024,
-            queue_capacity: 1024,
+            inbox_capacity: 4096,
+            queue_capacity: 2048,
             entity_capacity: 1024,
             ai_workers: 2,
+            max_loaded_chunks: REGION_CHUNK_SLOTS,
+            view_distance_chunks: 10,
+            mob_spawn_cap: 256,
         }
     }
 }
@@ -179,6 +203,14 @@ pub struct RegionMetrics {
     save_requests_processed: AtomicU64,
     flush_requests_processed: AtomicU64,
     chunks_queued: AtomicU64,
+    p95_tick_nanos: AtomicU64,
+    p99_tick_nanos: AtomicU64,
+    total_alloc_bytes: AtomicU64,
+    avg_alloc_bytes: AtomicU64,
+    ram_bytes: AtomicU64,
+    loaded_chunks: AtomicU64,
+    chunks_evicted: AtomicU64,
+    mob_spawn_rejections: AtomicU64,
 }
 
 impl RegionMetrics {
@@ -194,6 +226,14 @@ impl RegionMetrics {
             save_requests_processed: AtomicU64::new(0),
             flush_requests_processed: AtomicU64::new(0),
             chunks_queued: AtomicU64::new(0),
+            p95_tick_nanos: AtomicU64::new(0),
+            p99_tick_nanos: AtomicU64::new(0),
+            total_alloc_bytes: AtomicU64::new(0),
+            avg_alloc_bytes: AtomicU64::new(0),
+            ram_bytes: AtomicU64::new(0),
+            loaded_chunks: AtomicU64::new(0),
+            chunks_evicted: AtomicU64::new(0),
+            mob_spawn_rejections: AtomicU64::new(0),
         }
     }
 
@@ -209,6 +249,33 @@ impl RegionMetrics {
 
     fn record_ai_applied(&self) {
         self.ai_results_applied.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_profile(&self, summary: ProfileSummary) {
+        self.p95_tick_nanos
+            .store(summary.p95_tick_nanos, Ordering::Relaxed);
+        self.p99_tick_nanos
+            .store(summary.p99_tick_nanos, Ordering::Relaxed);
+        self.total_alloc_bytes
+            .store(summary.total_alloc_bytes, Ordering::Relaxed);
+        let avg_alloc = summary
+            .total_alloc_bytes
+            .checked_div(summary.total_ticks)
+            .unwrap_or(0);
+        self.avg_alloc_bytes.store(avg_alloc, Ordering::Relaxed);
+        self.ram_bytes.store(summary.ram_bytes, Ordering::Relaxed);
+    }
+
+    fn record_loaded_chunks(&self, chunks: usize) {
+        self.loaded_chunks.store(chunks as u64, Ordering::Relaxed);
+    }
+
+    fn record_chunk_evicted(&self) {
+        self.chunks_evicted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_mob_spawn_rejected(&self) {
+        self.mob_spawn_rejections.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn ticks(&self) -> u64 {
@@ -259,6 +326,46 @@ impl RegionMetrics {
 
     pub fn tps_milli(&self) -> u64 {
         (self.tps() * 1000.0) as u64
+    }
+
+    /// Rolling p95 region tick duration in nanoseconds.
+    pub fn p95_tick_nanos(&self) -> u64 {
+        self.p95_tick_nanos.load(Ordering::Relaxed)
+    }
+
+    /// Rolling p99 region tick duration in nanoseconds.
+    pub fn p99_tick_nanos(&self) -> u64 {
+        self.p99_tick_nanos.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative thread-local heap bytes allocated inside region ticks.
+    pub fn total_alloc_bytes(&self) -> u64 {
+        self.total_alloc_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Average heap bytes allocated per region tick.
+    pub fn avg_alloc_bytes(&self) -> u64 {
+        self.avg_alloc_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Estimated resident heap bytes owned by this region's chunks+entities.
+    pub fn ram_bytes(&self) -> u64 {
+        self.ram_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Resident loaded chunks in this region (last tick sample).
+    pub fn loaded_chunks(&self) -> usize {
+        self.loaded_chunks.load(Ordering::Relaxed) as usize
+    }
+
+    /// Chunks removed by view-distance culling or LRU cap eviction.
+    pub fn chunks_evicted(&self) -> u64 {
+        self.chunks_evicted.load(Ordering::Relaxed)
+    }
+
+    /// Mob spawns rejected because the per-region mob cap was reached.
+    pub fn mob_spawn_rejections(&self) -> u64 {
+        self.mob_spawn_rejections.load(Ordering::Relaxed)
     }
 }
 
@@ -465,6 +572,14 @@ impl RegionCluster {
         self.handles.get(&region).map(RegionHandle::metrics)
     }
 
+    /// Sum of last-sampled loaded chunks across all regions.
+    pub fn total_loaded_chunks(&self) -> usize {
+        self.handles
+            .values()
+            .map(|handle| handle.metrics().loaded_chunks())
+            .sum()
+    }
+
     pub fn regions(&self) -> impl Iterator<Item = Region> + '_ {
         self.handles.keys().copied()
     }
@@ -569,6 +684,21 @@ struct RegionShard {
     pending_flush_requests: u64,
     /// Non-blocking handle to the background storage workers.
     storage: Option<StorageHandle>,
+    /// Fixed-window tick profiler owned by the region thread.
+    profiler: Profiler,
+    /// Thread-local allocation counter baseline sampled at the end of the
+    /// previous tick, so profiler/logging allocations are excluded.
+    alloc_baseline: u64,
+    /// Wall-clock start of the current profile publication window.
+    profile_window_start: Instant,
+    /// Ticks recorded in the current profile publication window.
+    profile_window_ticks: u64,
+    /// Hard loaded-chunk cap for this region.
+    max_loaded_chunks: usize,
+    /// Player view distance used for chunk retention/culling.
+    view_distance_chunks: i32,
+    /// Per-region active mob cap.
+    mob_spawn_cap: usize,
 }
 
 impl RegionShard {
@@ -613,6 +743,10 @@ impl RegionShard {
         let spread_ticks = config.spread_ticks.max(1);
         let tick_dt = config.tick_interval.as_secs_f64() * spread_ticks as f64;
         let player_positions = Vec::with_capacity(config.entity_capacity);
+        let max_loaded_chunks = config.max_loaded_chunks.clamp(1, REGION_CHUNK_SLOTS);
+        let profiler = Profiler::new();
+        let profile_window_start = Instant::now();
+        let alloc_baseline = thread_allocated_bytes();
 
         Self {
             region,
@@ -633,11 +767,19 @@ impl RegionShard {
             dirty_cursor: 0,
             pending_flush_requests: 0,
             storage,
+            profiler,
+            alloc_baseline,
+            profile_window_start,
+            profile_window_ticks: 0,
+            max_loaded_chunks,
+            view_distance_chunks: config.view_distance_chunks.max(0),
+            mob_spawn_cap: config.mob_spawn_cap,
         }
     }
 
     fn tick(&mut self) {
         let started = Instant::now();
+        let alloc_start = self.alloc_baseline;
 
         while let Some(message) = self.inbox.try_pop() {
             self.handle_message(message);
@@ -654,6 +796,7 @@ impl RegionShard {
             }
         }
 
+        let entity_started = Instant::now();
         let stats = self.entities.simulate(
             self.tick,
             self.tick_dt,
@@ -666,14 +809,169 @@ impl RegionShard {
         while let Some(result) = self.ai_results.try_pop() {
             self.apply_path(result);
         }
+        let entity_nanos = entity_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
-        // Snapshot at most one dirty chunk per tick; compression and disk
-        // writes happen on storage worker threads.
+        // Chunk bookkeeping: view-distance culling, LRU cap and at most one
+        // dirty snapshot queued to background storage per tick.
+        let chunk_started = Instant::now();
+        self.cull_chunks();
         self.flush_one_dirty_chunk();
         self.record_flush_progress();
+        let chunk_nanos = chunk_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
+        let loaded_chunks = self.world.loaded_chunks();
+        let ram_bytes = self
+            .world
+            .ram_bytes()
+            .saturating_add(self.entities.ram_bytes());
+        let alloc_bytes = thread_allocated_since(alloc_start);
         let elapsed_nanos = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+
+        self.profiler.record(TickSnapshot {
+            region_id: self.region.packed_id(),
+            tick_nanos: elapsed_nanos,
+            entity_nanos,
+            chunk_nanos,
+            alloc_bytes,
+            ram_bytes,
+        });
         self.metrics.record_tick(elapsed_nanos, stats.active);
+        self.metrics.record_loaded_chunks(loaded_chunks);
+        self.publish_profile();
+
+        // Exclude profiler publication/logging allocations from the next
+        // tick's measured allocation delta.
+        self.alloc_baseline = thread_allocated_bytes();
+    }
+
+    /// Refresh rolling percentiles and publish one structured profile record
+    /// every `PROFILE_PUBLISH_INTERVAL_TICKS`.
+    fn publish_profile(&mut self) {
+        self.profile_window_ticks = self.profile_window_ticks.saturating_add(1);
+        if self.profile_window_ticks < PROFILE_PUBLISH_INTERVAL_TICKS {
+            return;
+        }
+        let summary = self.profiler.summary();
+        self.metrics.record_profile(summary);
+
+        let window_elapsed = self.profile_window_start.elapsed().as_secs_f64();
+        let tps = if window_elapsed > 0.0 {
+            self.profile_window_ticks as f64 / window_elapsed
+        } else {
+            0.0
+        };
+        let avg_alloc = summary
+            .total_alloc_bytes
+            .checked_div(summary.total_ticks)
+            .unwrap_or(0);
+        info!(
+            target: "beryllium::profile",
+            region_x = self.region.x,
+            region_z = self.region.z,
+            tps = tps,
+            p95_ms = summary.p95_tick_nanos as f64 / 1_000_000.0,
+            p99_ms = summary.p99_tick_nanos as f64 / 1_000_000.0,
+            avg_ms = summary.avg_tick_nanos as f64 / 1_000_000.0,
+            max_ms = summary.max_tick_nanos as f64 / 1_000_000.0,
+            ram_bytes = summary.ram_bytes,
+            alloc_bytes_tick = avg_alloc,
+            loaded_chunks = self.world.loaded_chunks(),
+            active_entities = self.entities.active_count(),
+            "region profile"
+        );
+
+        self.profile_window_ticks = 0;
+        self.profile_window_start = Instant::now();
+    }
+
+    /// Whether `chunk_x, chunk_z` is within a player's view distance (plus
+    /// eviction margin). Uses tracked player positions without allocating.
+    fn chunk_in_view(&self, chunk_x: i32, chunk_z: i32) -> bool {
+        let radius = self.view_distance_chunks.max(0) + VIEW_EVICTION_MARGIN_CHUNKS;
+        self.player_positions.iter().any(|player| {
+            let player_cx = (player[0] / CHUNK_WIDTH as f64).floor() as i32;
+            let player_cz = (player[2] / CHUNK_DEPTH as f64).floor() as i32;
+            (chunk_x - player_cx).abs() <= radius && (chunk_z - player_cz).abs() <= radius
+        })
+    }
+
+    /// View-distance culling + hard loaded-chunk cap with LRU eviction.
+    ///
+    /// View-distance culling only runs when the region has tracked players:
+    /// chunks outside every player's view are saved (if dirty) and unloaded.
+    /// When resident chunks still exceed `max_loaded_chunks`, the least
+    /// recently used chunk outside the view is evicted first, falling back to
+    /// the overall LRU chunk to honor the hard cap.
+    fn cull_chunks(&mut self) {
+        let (origin_x, origin_z) = self.region.chunk_origin();
+        if !self.player_positions.is_empty() {
+            for slot in 0..REGION_CHUNK_SLOTS {
+                let chunk_x = origin_x + (slot % REGION_SIZE_CHUNKS as usize) as i32;
+                let chunk_z = origin_z + (slot / REGION_SIZE_CHUNKS as usize) as i32;
+                if self.world.chunk(chunk_x, chunk_z).is_none() {
+                    continue;
+                }
+                if self.chunk_in_view(chunk_x, chunk_z) {
+                    continue;
+                }
+                if !self.evict_chunk(chunk_x, chunk_z) {
+                    // Background save queue is full: retry on a later tick.
+                    break;
+                }
+            }
+        }
+
+        while self.world.loaded_chunks() > self.max_loaded_chunks {
+            let victim = self
+                .world
+                .lru_victim(|chunk_x, chunk_z| self.chunk_in_view(chunk_x, chunk_z))
+                .or_else(|| self.world.lru_victim(|_, _| false));
+            let Some((chunk_x, chunk_z)) = victim else {
+                break;
+            };
+            if !self.evict_chunk(chunk_x, chunk_z) {
+                break;
+            }
+        }
+    }
+
+    /// Persist (if dirty) and remove one resident chunk. Returns `false` when
+    /// background save backpressure defers eviction to a later tick.
+    fn evict_chunk(&mut self, chunk_x: i32, chunk_z: i32) -> bool {
+        let slot = self.chunk_slot_index(chunk_x, chunk_z);
+        let was_dirty = slot.is_some_and(|index| self.dirty_chunks[index]);
+        if was_dirty {
+            match self.queue_chunk_save(chunk_x, chunk_z) {
+                Ok(()) => {}
+                Err(StorageError::QueueFull) => return false,
+                Err(error) => {
+                    warn!(
+                        region = %self.region,
+                        chunk_x,
+                        chunk_z,
+                        %error,
+                        "dirty chunk save failed before eviction; dropping cached data"
+                    );
+                }
+            }
+        }
+        if self.world.remove_chunk(chunk_x, chunk_z).is_some() {
+            if let Some(index) = slot {
+                self.dirty_chunks[index] = false;
+            }
+            self.metrics.record_chunk_evicted();
+            debug!(
+                region = %self.region,
+                chunk_x,
+                chunk_z,
+                was_dirty,
+                loaded_chunks = self.world.loaded_chunks(),
+                "evicted chunk"
+            );
+            true
+        } else {
+            false
+        }
     }
 
     fn handle_message(&mut self, message: RegionMessage) {
@@ -782,7 +1080,16 @@ impl RegionShard {
                 velocity,
                 flags,
             } => {
-                if let Some((entity_id, _slot)) =
+                if kind == EntityType::Mob
+                    && self.entities.count_type(EntityType::Mob) >= self.mob_spawn_cap
+                {
+                    self.metrics.record_mob_spawn_rejected();
+                    debug!(
+                        region = %self.region,
+                        mob_spawn_cap = self.mob_spawn_cap,
+                        "region mob spawn cap reached; spawn rejected"
+                    );
+                } else if let Some((entity_id, _slot)) =
                     self.entities
                         .spawn_from_pool(&mut self.pool, kind, position, velocity, flags)
                 {

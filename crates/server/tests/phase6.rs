@@ -43,6 +43,7 @@ fn fast_region_config() -> RegionConfig {
         queue_capacity: 512,
         entity_capacity: 64,
         ai_workers: 1,
+        ..RegionConfig::default()
     }
 }
 
