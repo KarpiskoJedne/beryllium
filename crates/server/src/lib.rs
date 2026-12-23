@@ -3,6 +3,7 @@
 #![warn(rust_2018_idioms)]
 
 pub mod config;
+pub mod moderation;
 pub mod region;
 pub mod systems;
 pub mod tick;

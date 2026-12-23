@@ -6,6 +6,7 @@
 //! region inbox, and the owning thread pushes `RegionEvent`s into its outbox.
 //! There are no global locks and no shared mutable world.
 
+use crate::moderation;
 use crate::systems::{PhysicsResult, run_systems};
 use crate::world::SPAWN_REGION;
 use beryllium_core::profiler::{
@@ -676,6 +677,8 @@ pub(crate) struct RegionShard {
     ai_results: Arc<BoundedQueue<PathResult>>,
     metrics: Arc<RegionMetrics>,
     player_positions: Vec<[f64; 3]>,
+    /// Auto-moderator / anti-cheat state for players in this region.
+    moderator: moderation::Moderator,
     activation_range: f64,
     /// Number of tick buckets used to stagger entity updates.
     pub(crate) spread_ticks: u64,
@@ -756,6 +759,7 @@ impl RegionShard {
             ai_results,
             metrics,
             player_positions,
+            moderator: moderation::Moderator::new(),
             activation_range: config.activation_range,
             spread_ticks,
             tick_dt,
@@ -997,10 +1001,24 @@ impl RegionShard {
                 broadcast,
                 source_id,
             } => {
-                if self
-                    .world
-                    .apply_block_change(change.x, change.y, change.z, change.block_id)
-                {
+                // Anti-cheat: validate block change rate before applying.
+                let now = Instant::now();
+                if let Err(events) = self.moderator.check_block_change(source_id, now) {
+                    for event in &events {
+                        warn!(
+                            region = %self.region,
+                            entity_id = source_id,
+                            action = %event.action,
+                            reason = %event.reason,
+                            "anti-cheat blocked block change"
+                        );
+                    }
+                } else if self.world.apply_block_change(
+                    change.x,
+                    change.y,
+                    change.z,
+                    change.block_id,
+                ) {
                     let center = BlockPos::new(change.x, change.y, change.z);
                     if self
                         .outbox
@@ -1019,36 +1037,65 @@ impl RegionShard {
                 entity_id,
                 position,
             } => {
-                // Lazy boot: load the flat spawn chunk on first player join.
-                if self.region == SPAWN_REGION && self.world.loaded_chunks() == 0 {
-                    self.world.load_flat_chunk(0, 0, 64, 1);
-                    self.world.mark_dirty(0, 0);
-                }
-                if let Some(slot) = self.entities.slot_of(entity_id) {
-                    self.entities.set_position(slot, position);
-                } else if self
-                    .entities
-                    .spawn(
-                        entity_id,
-                        EntityType::Player,
-                        position,
-                        [0.0; 3],
-                        EntityFlags::NONE,
-                    )
-                    .is_none()
+                // Anti-cheat: reject impossible positions on join.
+                if let Some(event) = self
+                    .moderator
+                    .check_impossible_position(entity_id.value(), position)
                 {
                     warn!(
                         region = %self.region,
                         entity_id = entity_id.value(),
-                        "region entity capacity exhausted; player not spawned"
+                        action = %event.action,
+                        reason = %event.reason,
+                        "anti-cheat rejected player join"
                     );
+                } else {
+                    // Lazy boot: load the flat spawn chunk on first player join.
+                    if self.region == SPAWN_REGION && self.world.loaded_chunks() == 0 {
+                        self.world.load_flat_chunk(0, 0, 64, 1);
+                        self.world.mark_dirty(0, 0);
+                    }
+                    if let Some(slot) = self.entities.slot_of(entity_id) {
+                        self.entities.set_position(slot, position);
+                    } else if self
+                        .entities
+                        .spawn(
+                            entity_id,
+                            EntityType::Player,
+                            position,
+                            [0.0; 3],
+                            EntityFlags::NONE,
+                        )
+                        .is_none()
+                    {
+                        warn!(
+                            region = %self.region,
+                            entity_id = entity_id.value(),
+                            "region entity capacity exhausted; player not spawned"
+                        );
+                    }
                 }
             }
             RegionMessage::PlayerMoved {
                 entity_id,
                 position,
             } => {
-                if let Some(slot) = self.entities.slot_of(entity_id) {
+                // Anti-cheat: validate movement speed.
+                let now = Instant::now();
+                if let Err(events) = self
+                    .moderator
+                    .check_movement(entity_id.value(), position, now)
+                {
+                    for event in &events {
+                        warn!(
+                            region = %self.region,
+                            entity_id = entity_id.value(),
+                            action = %event.action,
+                            reason = %event.reason,
+                            "anti-cheat blocked movement"
+                        );
+                    }
+                } else if let Some(slot) = self.entities.slot_of(entity_id) {
                     self.entities.set_position(slot, position);
                 } else if self
                     .entities
