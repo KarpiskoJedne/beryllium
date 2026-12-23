@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod region;
+pub mod systems;
 pub mod tick;
 pub mod world;
 

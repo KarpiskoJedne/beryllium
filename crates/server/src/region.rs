@@ -6,6 +6,7 @@
 //! region inbox, and the owning thread pushes `RegionEvent`s into its outbox.
 //! There are no global locks and no shared mutable world.
 
+use crate::systems::{PhysicsResult, run_systems};
 use crate::world::SPAWN_REGION;
 use beryllium_core::profiler::{
     ProfileSummary, Profiler, TickSnapshot, thread_allocated_bytes, thread_allocated_since,
@@ -662,10 +663,12 @@ impl Drop for RegionCluster {
     }
 }
 
-struct RegionShard {
+pub(crate) struct RegionShard {
     region: Region,
-    world: RegionWorld,
-    entities: EntitySoA,
+    /// Chunks owned by this region (ECS-backed).
+    pub(crate) world: RegionWorld,
+    /// Entities owned by this region (SoA storage).
+    pub(crate) entities: EntitySoA,
     pool: EntityPool,
     inbox: Arc<BoundedQueue<RegionMessage>>,
     outbox: Arc<BoundedQueue<RegionEvent>>,
@@ -674,9 +677,12 @@ struct RegionShard {
     metrics: Arc<RegionMetrics>,
     player_positions: Vec<[f64; 3]>,
     activation_range: f64,
-    spread_ticks: u64,
-    tick_dt: f64,
-    tick: u64,
+    /// Number of tick buckets used to stagger entity updates.
+    pub(crate) spread_ticks: u64,
+    /// Seconds per tick (tick_interval * spread_ticks).
+    pub(crate) tick_dt: f64,
+    /// Current tick counter.
+    pub(crate) tick: u64,
     /// Dirty chunk slots; at most one snapshot is queued per tick.
     /// Save-all requests waiting for dirty snapshots to drain under queue
     /// backpressure.
@@ -793,12 +799,20 @@ impl RegionShard {
             &self.player_positions,
             self.activation_range,
         );
-        self.tick = self.tick.wrapping_add(1);
 
         while let Some(result) = self.ai_results.try_pop() {
             self.apply_path(result);
         }
         let entity_nanos = entity_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+
+        // Gameplay systems: physics, collisions, combat, lighting.
+        let mut physics_result = PhysicsResult::default();
+        let systems_started = Instant::now();
+        run_systems(self, &mut physics_result);
+        let systems_nanos = systems_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let entity_nanos = entity_nanos.saturating_add(systems_nanos);
+
+        self.tick = self.tick.wrapping_add(1);
 
         // Chunk bookkeeping: view-distance culling, LRU cap and at most one
         // dirty snapshot queued to background storage per tick.
