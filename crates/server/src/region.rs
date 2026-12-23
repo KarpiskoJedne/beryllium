@@ -583,6 +583,48 @@ impl RegionCluster {
             .sum()
     }
 
+    /// Aggregate metrics across all regions for the /status endpoint.
+    pub fn aggregate_metrics(&self) -> AggregateMetrics {
+        let mut total_tps = 0.0;
+        let mut max_p99_ms: f64 = 0.0;
+        let mut total_ram_bytes = 0u64;
+        let mut total_alloc_bytes = 0u64;
+        let mut total_evictions = 0u64;
+        let mut total_mob_rejections = 0u64;
+        let mut total_active_entities = 0usize;
+        let mut total_loaded_chunks = 0usize;
+        let mut region_count = 0usize;
+
+        for handle in self.handles.values() {
+            let m = handle.metrics();
+            total_tps += m.tps();
+            max_p99_ms = max_p99_ms.max(m.p99_tick_nanos() as f64 / 1_000_000.0);
+            total_ram_bytes = total_ram_bytes.saturating_add(m.ram_bytes());
+            total_alloc_bytes = total_alloc_bytes.saturating_add(m.total_alloc_bytes());
+            total_evictions = total_evictions.saturating_add(m.chunks_evicted());
+            total_mob_rejections = total_mob_rejections.saturating_add(m.mob_spawn_rejections());
+            total_active_entities = total_active_entities.saturating_add(m.active_entities());
+            total_loaded_chunks = total_loaded_chunks.saturating_add(m.loaded_chunks());
+            region_count += 1;
+        }
+
+        AggregateMetrics {
+            region_count,
+            avg_tps: if region_count > 0 {
+                total_tps / region_count as f64
+            } else {
+                0.0
+            },
+            max_p99_ms,
+            total_ram_bytes,
+            total_alloc_bytes,
+            total_evictions,
+            total_mob_rejections,
+            total_active_entities,
+            total_loaded_chunks,
+        }
+    }
+
     pub fn regions(&self) -> impl Iterator<Item = Region> + '_ {
         self.handles.keys().copied()
     }
@@ -594,7 +636,23 @@ impl RegionCluster {
     pub fn is_empty(&self) -> bool {
         self.handles.is_empty()
     }
+}
 
+/// Aggregated metrics across all regions, for the /status endpoint.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AggregateMetrics {
+    pub region_count: usize,
+    pub avg_tps: f64,
+    pub max_p99_ms: f64,
+    pub total_ram_bytes: u64,
+    pub total_alloc_bytes: u64,
+    pub total_evictions: u64,
+    pub total_mob_rejections: u64,
+    pub total_active_entities: usize,
+    pub total_loaded_chunks: usize,
+}
+
+impl RegionCluster {
     /// Storage handle wired into this cluster, if any.
     pub fn storage_handle(&self) -> Option<&StorageHandle> {
         self.storage.as_ref()

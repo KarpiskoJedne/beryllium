@@ -27,6 +27,10 @@ bytes = "1"
 tokio = { version = "1", features = ["full"] }
 aes = "0.9"
 
+# Web / HTTP
+axum = "0.7"
+serde = { version = "1", features = ["derive"] }
+
 # Storage / compression / io_uring
 lz4_flex = "0.14"
 zstd = { version = "0.14", default-features = false }

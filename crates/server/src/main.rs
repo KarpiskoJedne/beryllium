@@ -14,6 +14,7 @@ use beryllium_server::{
 };
 use beryllium_storage::{Storage, StorageConfig};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, info, warn};
@@ -86,8 +87,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         view_distance_chunks: i32::from(config.view_distance),
         ..RegionConfig::default()
     };
-    let cluster = RegionCluster::spawn_with_storage([SPAWN_REGION], region_config, storage_handle);
+    let cluster = Arc::new(RegionCluster::spawn_with_storage(
+        [SPAWN_REGION],
+        region_config,
+        storage_handle,
+    ));
     info!(regions = cluster.len(), "region simulation threads started");
+
+    // Start the /status HTTP observability endpoint on port 8080.
+    let status_cluster = Arc::clone(&cluster);
+    let status_addr: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
+    tokio::spawn(async move {
+        beryllium_server::status::serve(status_cluster, status_addr).await;
+    });
+    info!("status HTTP server listening on 8080");
 
     let mut connections: HashMap<u64, Connection> = HashMap::new();
     let mut id_counter = ConnectionIdCounter::default();
@@ -190,7 +203,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Err(error) = cluster.flush_storage(Duration::from_secs(10)) {
         warn!(%error, "failed to flush chunk storage during shutdown");
     }
-    cluster.shutdown();
+    if let Ok(cluster) = Arc::try_unwrap(cluster) {
+        cluster.shutdown();
+    }
     match storage.shutdown() {
         Ok(()) => info!("chunk storage stopped"),
         Err(error) => warn!(%error, "chunk storage shutdown reported errors"),

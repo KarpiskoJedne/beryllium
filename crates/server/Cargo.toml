@@ -12,6 +12,8 @@ beryllium-net = { path = "../net" }
 beryllium-protocol = { path = "../protocol" }
 beryllium-storage = { path = "../storage" }
 beryllium-world = { path = "../world" }
+axum = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 bytes = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }

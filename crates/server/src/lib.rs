@@ -5,6 +5,7 @@
 pub mod config;
 pub mod moderation;
 pub mod region;
+pub mod status;
 pub mod systems;
 pub mod tick;
 pub mod world;

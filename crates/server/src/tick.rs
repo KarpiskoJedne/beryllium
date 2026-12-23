@@ -63,6 +63,7 @@ pub async fn run_tick(connections: &mut HashMap<u64, Connection>, world: &mut Wo
     let mut joined: Vec<u64> = Vec::new();
 
     // ── Pass 1: poll sockets, decode, dispatch ──
+    let online_count = connections.len() as u32;
     for (id, conn) in connections.iter_mut() {
         match conn.poll_read_and_decode() {
             Ok(ReadStatus::Eof) => {
@@ -89,7 +90,7 @@ pub async fn run_tick(connections: &mut HashMap<u64, Connection>, world: &mut Wo
         let mut packets = std::mem::take(&mut conn.inbound);
         for frame in packets.drain(..) {
             let previous_state = conn.session;
-            let result = dispatch(conn.session, &frame);
+            let result = dispatch(conn.session, &frame, online_count);
 
             // KeepAlive responses are matched on the connection.
             if previous_state == SessionState::Play
@@ -297,6 +298,7 @@ pub async fn run_sharded_tick_with_scratch(
     joined.clear();
 
     // ── Pass 1: poll sockets, decode, dispatch ──
+    let online_count = connections.len() as u32;
     for (id, conn) in connections.iter_mut() {
         match conn.poll_read_and_decode() {
             Ok(ReadStatus::Eof) => {
@@ -321,7 +323,7 @@ pub async fn run_sharded_tick_with_scratch(
         let mut packets = std::mem::take(&mut conn.inbound);
         for frame in packets.drain(..) {
             let previous_state = conn.session;
-            let result: DispatchResult = dispatch(conn.session, &frame);
+            let result: DispatchResult = dispatch(conn.session, &frame, online_count);
 
             if previous_state == SessionState::Play
                 && let Ok(keepalive_id) = decode_keepalive_id(&frame)

@@ -56,7 +56,10 @@ impl DispatchResult {
 }
 
 /// Dispatch a packet frame based on the current session state.
-pub fn dispatch(state: SessionState, frame: &PacketFrame) -> DispatchResult {
+///
+/// `online_count` is the current number of connected players, used for the
+/// status response MOTD player count.
+pub fn dispatch(state: SessionState, frame: &PacketFrame, online_count: u32) -> DispatchResult {
     let mut payload = &frame.payload[..];
     let packet_id = match varint::read_varint_advance(&mut payload) {
         Some(id) => id,
@@ -75,7 +78,7 @@ pub fn dispatch(state: SessionState, frame: &PacketFrame) -> DispatchResult {
 
     match state {
         SessionState::Handshaking => dispatch_handshaking(packet_id, payload),
-        SessionState::Status => dispatch_status(packet_id, payload),
+        SessionState::Status => dispatch_status(packet_id, payload, online_count),
         SessionState::Login => dispatch_login(packet_id, payload),
         SessionState::Configuration => dispatch_configuration(packet_id, payload),
         SessionState::Play => dispatch_play(packet_id, payload),
@@ -123,14 +126,15 @@ fn dispatch_handshaking(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
     }
 }
 
-fn dispatch_status(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
+fn dispatch_status(packet_id: i32, mut payload: &[u8], online_count: u32) -> DispatchResult {
     match packet_id {
         STATUS_REQUEST_ID => {
             let _ = StatusRequest::decode(&mut payload);
-            let motd = r#"{"version":{"name":"1.21","protocol":763},"players":{"max":1500,"online":0},"description":{"text":"A Beryllium Server"}}"#;
-            let response = StatusResponse {
-                json: motd.to_string(),
-            };
+            let motd = format!(
+                r#"{{"version":{{"name":"1.21","protocol":763}},"players":{{"max":1500,"online":{}}},"description":{{"text":"A Beryllium Server"}}}}"#,
+                online_count
+            );
+            let response = StatusResponse { json: motd };
             let mut buf = BytesMut::new();
             buf.reserve(64);
             varint::write_varint(&mut buf, STATUS_REQUEST_ID);
@@ -373,7 +377,7 @@ mod tests {
 
         let frame = PacketFrame::new(buf);
 
-        let result = dispatch(SessionState::Handshaking, &frame);
+        let result = dispatch(SessionState::Handshaking, &frame, 0);
         assert_eq!(result.next_state, SessionState::Status);
         assert!(result.disconnect.is_none());
         assert!(result.responses.is_empty());
@@ -386,7 +390,7 @@ mod tests {
         varint::write_varint(&mut payload, STATUS_REQUEST_ID);
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Status, &frame);
+        let result = dispatch(SessionState::Status, &frame, 0);
         assert_eq!(result.next_state, SessionState::Status);
         assert_eq!(result.responses.len(), 1);
         assert!(result.disconnect.is_none());
@@ -400,7 +404,7 @@ mod tests {
         payload.extend_from_slice(&12345i64.to_be_bytes());
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Status, &frame);
+        let result = dispatch(SessionState::Status, &frame, 0);
         assert_eq!(result.responses.len(), 1);
         // Response frame: packet id 0x01 + 8-byte pong payload.
         let resp = &result.responses[0];
@@ -424,7 +428,7 @@ mod tests {
         payload.extend_from_slice(b"Tester");
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Login, &frame);
+        let result = dispatch(SessionState::Login, &frame, 0);
         assert_eq!(result.next_state, SessionState::Configuration);
         assert!(result.disconnect.is_none());
         assert_eq!(result.responses.len(), 1);
@@ -440,7 +444,7 @@ mod tests {
         varint::write_varint(&mut payload, CONFIGURATION_FINISH_ID);
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Configuration, &frame);
+        let result = dispatch(SessionState::Configuration, &frame, 0);
         assert_eq!(result.next_state, SessionState::Play);
         assert!(result.disconnect.is_none());
         assert_eq!(result.responses.len(), 1);
@@ -461,7 +465,7 @@ mod tests {
         payload.put_u8(1); // on_ground
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Play, &frame);
+        let result = dispatch(SessionState::Play, &frame, 0);
         assert_eq!(result.next_state, SessionState::Play);
         assert!(result.disconnect.is_none());
         assert_eq!(result.responses.len(), 0);
@@ -486,7 +490,7 @@ mod tests {
         varint::write_varint(&mut payload, 1); // block_id = stone
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Play, &frame);
+        let result = dispatch(SessionState::Play, &frame, 0);
         assert_eq!(result.next_state, SessionState::Play);
         assert!(result.disconnect.is_none());
         assert_eq!(result.responses.len(), 0);
@@ -513,7 +517,7 @@ mod tests {
         payload.extend_from_slice(&0i32.to_be_bytes()); // teleport_id
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Play, &frame);
+        let result = dispatch(SessionState::Play, &frame, 0);
         assert_eq!(result.next_state, SessionState::Play);
         assert!(result.disconnect.is_none());
         assert!(result.responses.is_empty());
@@ -527,7 +531,7 @@ mod tests {
         payload.extend_from_slice(&1.0f64.to_be_bytes()); // only partial payload
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Play, &frame);
+        let result = dispatch(SessionState::Play, &frame, 0);
         assert!(result.disconnect.is_some());
         assert!(result.broadcasts.is_empty());
         assert!(result.player_pose.is_none());
@@ -545,7 +549,7 @@ mod tests {
         payload.put_u8(1);
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Play, &frame);
+        let result = dispatch(SessionState::Play, &frame, 0);
         let broadcast = &result.broadcasts[0];
         assert_eq!(broadcast.center, BlockPos::new(-1, 64, -4));
     }
