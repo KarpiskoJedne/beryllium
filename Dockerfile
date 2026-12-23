@@ -27,7 +27,8 @@ COPY tools ./tools
 # (panic="abort" + lto + codegen-units=1 in Cargo.toml for small, fast binary)
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/beryllium/target \
-    cargo build --release --bin beryllium
+    cargo build --release --package beryllium-server --bin beryllium \
+    && cp /beryllium/target/release/beryllium /beryllium/beryllium
 
 ###############################################################################
 # Stage 2 — Runtime
@@ -46,7 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R beryllium:beryllium /beryllium
 
 # Copy the built binary from the builder stage
-COPY --from=builder /beryllium/target/release/beryllium /usr/local/bin/beryllium
+COPY --from=builder /beryllium/beryllium /usr/local/bin/beryllium
 
 # World data directory (mount a volume here for persistence)
 VOLUME ["/beryllium/world"]
