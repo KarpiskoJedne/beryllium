@@ -7,12 +7,14 @@ pub mod chunk;
 pub mod chunk_pos;
 pub mod palette;
 pub mod region;
+pub mod world_gen;
 
 pub use beryllium_core::Region;
 pub use chunk::Chunk;
 pub use chunk_pos::{ChunkPos, LruStamp};
 pub use palette::Palette;
 pub use region::RegionWorld;
+pub use world_gen::{WorldGen, WorldGenManager, WorldGenType};
 
 #[cfg(test)]
 mod tests {
