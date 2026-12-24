@@ -3,7 +3,7 @@
 //! Tracks banned players and persists them to disk.
 //! Toggleable via BERYLLIUM_MODULE_BANLIST.
 
-use crate::modules::Module;
+use crate::modules::{Module, ModuleSettings};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
