@@ -8,7 +8,7 @@ pub mod format;
 pub mod store;
 pub mod wal;
 
-pub use backend::{IoContext, StorageStats};
+pub use backend::{AnvilBackend, BrstBackend, IoContext, StorageBackend, StorageStats};
 pub use format::{
     CHUNK_RECORD_HEADER_SIZE, Compression, StorageFormat, checksum32, decode_chunk_record,
     encode_chunk_record,

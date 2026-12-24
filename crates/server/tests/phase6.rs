@@ -57,6 +57,7 @@ fn storage_config(root: &Path) -> StorageConfig {
         read_workers: 2,
         queue_capacity: 256,
         use_io_uring: true,
+        ..StorageConfig::default()
     }
 }
 
@@ -484,6 +485,7 @@ fn save_all_retries_under_background_queue_backpressure() {
         // region's one-per-tick retry path to finish the unqueued suffix.
         queue_capacity: 16,
         use_io_uring: true,
+        ..StorageConfig::default()
     })
     .unwrap();
     let cluster =

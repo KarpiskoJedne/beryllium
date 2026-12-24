@@ -6,7 +6,7 @@
 //! bounded lock-free queues, so simulation and network threads never block on
 //! disk I/O.
 
-use crate::backend::{IoContext, StorageStats};
+use crate::backend::{IoContext, StorageBackend, StorageStats};
 use crate::format::{
     CHUNK_RECORD_HEADER_SIZE, CHUNKS_DIR, FORMAT_FILE, STORAGE_FORMAT_VERSION, StorageFormat,
     WAL_FILE, decode_chunk_record, encode_chunk_record,
@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 /// Configuration for opening a storage engine.
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
 pub struct StorageConfig {
     /// World directory containing `format.bin`, `wal.log` and `chunks/`.
     pub root: PathBuf,
@@ -39,17 +39,14 @@ pub struct StorageConfig {
     pub queue_capacity: usize,
     /// Prefer io_uring on Linux; falls back automatically if unavailable.
     pub use_io_uring: bool,
+    /// Storage backend for reading/writing chunk records. Defaults to
+    /// `BrstBackend` (Beryllium's native BRST format).
+    pub backend: Option<Box<dyn StorageBackend>>,
 }
 
-impl Default for StorageConfig {
-    fn default() -> Self {
-        Self {
-            root: PathBuf::from("world"),
-            format: StorageFormat::default(),
-            read_workers: 2,
-            queue_capacity: 256,
-            use_io_uring: true,
-        }
+impl StorageConfig {
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -762,6 +759,7 @@ mod tests {
             read_workers: 2,
             queue_capacity: 64,
             use_io_uring: true,
+            ..StorageConfig::default()
         })
         .unwrap();
         let handle = storage.handle();
