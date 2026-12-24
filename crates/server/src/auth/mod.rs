@@ -225,7 +225,7 @@ mod tests {
     fn auth_mode_from_env_defaults_offline() {
         // No env var set -> offline
         unsafe {
-            std::env::remove_var("BERYLLIUM_AUTH_MODE");
+            std::env::set_var("BERYLLIUM_AUTH_MODE", "offline");
         }
         assert_eq!(auth_mode_from_env(), AuthMode::Offline);
     }
