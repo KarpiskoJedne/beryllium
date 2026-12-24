@@ -18,10 +18,17 @@ pub mod world;
 pub use beryllium_storage::{
     Compression, Storage, StorageConfig, StorageError, StorageFormat, StorageHandle,
 };
+pub use auth::{Authenticator, AuthMode, auth_mode_from_env};
+pub use combat::CombatSystem;
 pub use config::ServerConfig;
+pub use modules::{Module, ModuleRegistry, ModuleSettings, ModuleId, NegotiationResult};
+pub use physics::PhysicsSystem;
+pub use plugins::PluginRegistry;
 pub use region::{
     RegionCluster, RegionConfig, RegionEvent, RegionHandle, RegionMessage, RegionMetrics,
 };
+pub use status::StatusResponse;
+pub use systems::PhysicsResult;
 pub use tick::{
     NetworkTickScratch, SPAWN_POSITION, run_sharded_tick, run_sharded_tick_with_scratch, run_tick,
     within_interest,
