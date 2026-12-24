@@ -554,11 +554,13 @@ async fn encrypted_connection_login_and_movement_work_when_enabled() {
     let handshake = frame_bytes(&handshake_frame(2));
     client.send_plain_part(&handshake[..3]).await;
     tokio::time::sleep(Duration::from_millis(10)).await;
-    run_tick(&mut connections, &mut world).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_tick(&mut connections, &mut world, &auth).await;
     assert_eq!(connections[&1].session, SessionState::Handshaking);
     client.send_plain_part(&handshake[3..]).await;
     tokio::time::sleep(Duration::from_millis(10)).await;
-    run_tick(&mut connections, &mut world).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_tick(&mut connections, &mut world, &auth).await;
     assert_eq!(connections[&1].session, SessionState::Login);
 
     // Tick 3: LoginStart arrives encrypted; server flushes LoginSuccess.
@@ -566,7 +568,8 @@ async fn encrypted_connection_login_and_movement_work_when_enabled() {
         .send_plain(&frame_bytes(&login_start_frame("Tester")))
         .await;
     tokio::time::sleep(Duration::from_millis(10)).await;
-    run_tick(&mut connections, &mut world).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_tick(&mut connections, &mut world, &auth).await;
     assert_eq!(connections[&1].session, SessionState::Configuration);
     let login_success = client
         .next_frame(Duration::from_secs(2))
@@ -585,7 +588,8 @@ async fn encrypted_connection_login_and_movement_work_when_enabled() {
         .send_plain(&frame_bytes(&finish_config_frame()))
         .await;
     tokio::time::sleep(Duration::from_millis(10)).await;
-    run_tick(&mut connections, &mut world).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_tick(&mut connections, &mut world, &auth).await;
     assert_eq!(connections[&1].session, SessionState::Play);
     assert!(connections[&1].player_session.is_some());
     for expected in [PLAY_JOIN_GAME_ID, PLAY_MAP_CHUNK_ID, PLAY_SPAWN_POSITION_ID] {
@@ -601,7 +605,8 @@ async fn encrypted_connection_login_and_movement_work_when_enabled() {
         .send_plain(&frame_bytes(&movement_frame(2.0, 65.0, 0.0)))
         .await;
     tokio::time::sleep(Duration::from_millis(10)).await;
-    run_tick(&mut connections, &mut world).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_tick(&mut connections, &mut world, &auth).await;
     assert_eq!(
         connections[&1].position,
         Some(BlockPos::new(2, 65, 0)),

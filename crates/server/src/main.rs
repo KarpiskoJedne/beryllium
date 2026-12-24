@@ -8,6 +8,7 @@
 use beryllium_core::CountingAllocator;
 use beryllium_core::tick::{MS_PER_TICK, TickRate};
 use beryllium_net::{Connection, TcpListener};
+use beryllium_server::auth::{Authenticator, auth_mode_from_env};
 use beryllium_server::{
     NetworkTickScratch, RegionCluster, RegionConfig, SPAWN_REGION, ServerConfig,
     run_sharded_tick_with_scratch,
@@ -54,6 +55,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         warn!(%warning, "invalid server configuration environment variable");
     }
     let tick_rate = TickRate::default();
+
+    // Initialize authenticator based on BERYLLIUM_AUTH_MODE env var.
+    let auth_mode = auth_mode_from_env();
+    let authenticator = Authenticator::new(auth_mode);
+    info!(auth_mode = ?auth_mode, "authentication mode initialized");
 
     info!(
         "Beryllium server starting — bind {}:{}, max_players {}, view_distance {}, tick {} tps",
@@ -161,7 +167,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // broadcasts, send KeepAlive, and flush once per connection.
             _ = tick_interval.tick() => {
                 let now = Instant::now();
-                run_sharded_tick_with_scratch(&mut connections, &cluster, &mut tick_scratch).await;
+                let auth = |username: &str| -> Result<String, String> {
+                    authenticator.authenticate(username).map(|r| r.uuid)
+                };
+                run_sharded_tick_with_scratch(
+                    &mut connections,
+                    &cluster,
+                    &mut tick_scratch,
+                    &auth,
+                )
+                .await;
                 let elapsed = now.elapsed();
                 if elapsed > Duration::from_millis(MS_PER_TICK) {
                     warn!(tick_ms = %elapsed.as_millis(), "tick over budget");

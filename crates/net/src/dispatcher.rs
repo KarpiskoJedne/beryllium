@@ -59,7 +59,7 @@ impl DispatchResult {
 ///
 /// `online_count` is the current number of connected players, used for the
 /// status response MOTD player count.
-pub fn dispatch(state: SessionState, frame: &PacketFrame, online_count: u32) -> DispatchResult {
+pub fn dispatch(state: SessionState, frame: &PacketFrame, online_count: u32, auth: &dyn Fn(&str) -> Result<String, String>) -> DispatchResult {
     let mut payload = &frame.payload[..];
     let packet_id = match varint::read_varint_advance(&mut payload) {
         Some(id) => id,
@@ -79,7 +79,7 @@ pub fn dispatch(state: SessionState, frame: &PacketFrame, online_count: u32) -> 
     match state {
         SessionState::Handshaking => dispatch_handshaking(packet_id, payload),
         SessionState::Status => dispatch_status(packet_id, payload, online_count),
-        SessionState::Login => dispatch_login(packet_id, payload),
+        SessionState::Login => dispatch_login(packet_id, payload, auth),
         SessionState::Configuration => dispatch_configuration(packet_id, payload),
         SessionState::Play => dispatch_play(packet_id, payload),
         SessionState::Closed => DispatchResult {
@@ -179,7 +179,11 @@ fn dispatch_status(packet_id: i32, mut payload: &[u8], online_count: u32) -> Dis
     }
 }
 
-fn dispatch_login(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
+fn dispatch_login(
+    packet_id: i32,
+    mut payload: &[u8],
+    auth: &dyn Fn(&str) -> Result<String, String>,
+) -> DispatchResult {
     if packet_id != LOGIN_START_ID {
         return unimplemented_response(SessionState::Login, "unexpected login packet");
     }
@@ -190,14 +194,24 @@ fn dispatch_login(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
         }
     };
 
-    // Offline mode: generate a UUID based on the username (not a real UUID, just deterministic).
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    login_start.name.hash(&mut hasher);
-    let uuid = format!("{:032x}", hasher.finish());
-
     let username = login_start.name.clone();
+
+    // Authenticate via the provided auth closure.
+    let uuid = match auth(&username) {
+        Ok(uuid) => uuid,
+        Err(reason) => {
+            return DispatchResult {
+                responses: Vec::new(),
+                broadcasts: Vec::new(),
+                block_changes: Vec::new(),
+                player_pose: None,
+                next_state: SessionState::Login,
+                disconnect: Some(reason),
+                created_session: None,
+            };
+        }
+    };
+
     let login_success = LoginSuccess {
         uuid: uuid.clone(),
         username: username.clone(),
@@ -377,7 +391,7 @@ mod tests {
 
         let frame = PacketFrame::new(buf);
 
-        let result = dispatch(SessionState::Handshaking, &frame, 0);
+        let result = dispatch(SessionState::Handshaking, &frame, 0, &|_| Ok("test-uuid".to_string()));
         assert_eq!(result.next_state, SessionState::Status);
         assert!(result.disconnect.is_none());
         assert!(result.responses.is_empty());
@@ -390,7 +404,7 @@ mod tests {
         varint::write_varint(&mut payload, STATUS_REQUEST_ID);
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Status, &frame, 0);
+        let result = dispatch(SessionState::Status, &frame, 0, &|_| Ok("test-uuid".to_string()));
         assert_eq!(result.next_state, SessionState::Status);
         assert_eq!(result.responses.len(), 1);
         assert!(result.disconnect.is_none());
@@ -404,7 +418,7 @@ mod tests {
         payload.extend_from_slice(&12345i64.to_be_bytes());
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Status, &frame, 0);
+        let result = dispatch(SessionState::Status, &frame, 0, &|_| Ok("test-uuid".to_string()));
         assert_eq!(result.responses.len(), 1);
         // Response frame: packet id 0x01 + 8-byte pong payload.
         let resp = &result.responses[0];
@@ -428,7 +442,7 @@ mod tests {
         payload.extend_from_slice(b"Tester");
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Login, &frame, 0);
+        let result = dispatch(SessionState::Login, &frame, 0, &|_| Ok("test-uuid".to_string()));
         assert_eq!(result.next_state, SessionState::Configuration);
         assert!(result.disconnect.is_none());
         assert_eq!(result.responses.len(), 1);
@@ -444,7 +458,7 @@ mod tests {
         varint::write_varint(&mut payload, CONFIGURATION_FINISH_ID);
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Configuration, &frame, 0);
+        let result = dispatch(SessionState::Configuration, &frame, 0, &|_| Ok("test-uuid".to_string()));
         assert_eq!(result.next_state, SessionState::Play);
         assert!(result.disconnect.is_none());
         assert_eq!(result.responses.len(), 1);
@@ -465,7 +479,7 @@ mod tests {
         payload.put_u8(1); // on_ground
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Play, &frame, 0);
+        let result = dispatch(SessionState::Play, &frame, 0, &|_| Ok("test-uuid".to_string()));
         assert_eq!(result.next_state, SessionState::Play);
         assert!(result.disconnect.is_none());
         assert_eq!(result.responses.len(), 0);
@@ -490,7 +504,7 @@ mod tests {
         varint::write_varint(&mut payload, 1); // block_id = stone
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Play, &frame, 0);
+        let result = dispatch(SessionState::Play, &frame, 0, &|_| Ok("test-uuid".to_string()));
         assert_eq!(result.next_state, SessionState::Play);
         assert!(result.disconnect.is_none());
         assert_eq!(result.responses.len(), 0);
@@ -517,7 +531,7 @@ mod tests {
         payload.extend_from_slice(&0i32.to_be_bytes()); // teleport_id
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Play, &frame, 0);
+        let result = dispatch(SessionState::Play, &frame, 0, &|_| Ok("test-uuid".to_string()));
         assert_eq!(result.next_state, SessionState::Play);
         assert!(result.disconnect.is_none());
         assert!(result.responses.is_empty());
@@ -531,7 +545,7 @@ mod tests {
         payload.extend_from_slice(&1.0f64.to_be_bytes()); // only partial payload
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Play, &frame, 0);
+        let result = dispatch(SessionState::Play, &frame, 0, &|_| Ok("test-uuid".to_string()));
         assert!(result.disconnect.is_some());
         assert!(result.broadcasts.is_empty());
         assert!(result.player_pose.is_none());
@@ -549,7 +563,7 @@ mod tests {
         payload.put_u8(1);
         let frame = PacketFrame::new(payload);
 
-        let result = dispatch(SessionState::Play, &frame, 0);
+        let result = dispatch(SessionState::Play, &frame, 0, &|_| Ok("test-uuid".to_string()));
         let broadcast = &result.broadcasts[0];
         assert_eq!(broadcast.center, BlockPos::new(-1, 64, -4));
     }

@@ -57,7 +57,11 @@ pub fn within_interest(center: BlockPos, observer: BlockPos, view_distance: u8) 
 /// 3. Fan out movement and block updates only to nearby players (shared
 ///    reference-counted `Bytes`, no per-recipient serialization).
 /// 4. Send KeepAlive when due and flush each connection once.
-pub async fn run_tick(connections: &mut HashMap<u64, Connection>, world: &mut WorldState) {
+pub async fn run_tick(
+    connections: &mut HashMap<u64, Connection>,
+    world: &mut WorldState,
+    auth: &dyn Fn(&str) -> Result<String, String>,
+) {
     let mut to_close: Vec<u64> = Vec::new();
     let mut pending: Vec<PendingBroadcast> = Vec::new();
     let mut joined: Vec<u64> = Vec::new();
@@ -90,7 +94,7 @@ pub async fn run_tick(connections: &mut HashMap<u64, Connection>, world: &mut Wo
         let mut packets = std::mem::take(&mut conn.inbound);
         for frame in packets.drain(..) {
             let previous_state = conn.session;
-            let result = dispatch(conn.session, &frame, online_count);
+            let result = dispatch(conn.session, &frame, online_count, auth);
 
             // KeepAlive responses are matched on the connection.
             if previous_state == SessionState::Play
@@ -276,9 +280,13 @@ pub async fn run_tick(connections: &mut HashMap<u64, Connection>, world: &mut Wo
 /// async network loop. World mutations and entity updates are sent as
 /// lock-free messages to the owning region thread; block-change broadcasts
 /// come back through the region outbox and are fanned out to nearby players.
-pub async fn run_sharded_tick(connections: &mut HashMap<u64, Connection>, cluster: &RegionCluster) {
+pub async fn run_sharded_tick(
+    connections: &mut HashMap<u64, Connection>,
+    cluster: &RegionCluster,
+    auth: &dyn Fn(&str) -> Result<String, String>,
+) {
     let mut scratch = NetworkTickScratch::default();
-    run_sharded_tick_with_scratch(connections, cluster, &mut scratch).await;
+    run_sharded_tick_with_scratch(connections, cluster, &mut scratch, auth).await;
 }
 
 /// Sharded network tick using caller-owned scratch buffers (zero per-tick
@@ -287,6 +295,7 @@ pub async fn run_sharded_tick_with_scratch(
     connections: &mut HashMap<u64, Connection>,
     cluster: &RegionCluster,
     scratch: &mut NetworkTickScratch,
+    auth: &dyn Fn(&str) -> Result<String, String>,
 ) {
     let NetworkTickScratch {
         to_close,
@@ -323,7 +332,8 @@ pub async fn run_sharded_tick_with_scratch(
         let mut packets = std::mem::take(&mut conn.inbound);
         for frame in packets.drain(..) {
             let previous_state = conn.session;
-            let result: DispatchResult = dispatch(conn.session, &frame, online_count);
+            let result: DispatchResult =
+                dispatch(conn.session, &frame, online_count, auth);
 
             if previous_state == SessionState::Play
                 && let Ok(keepalive_id) = decode_keepalive_id(&frame)

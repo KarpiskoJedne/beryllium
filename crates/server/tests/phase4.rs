@@ -175,7 +175,8 @@ async fn status_handshake_ping_pong_works() {
     let mut connections = HashMap::new();
     connections.insert(1, conn);
 
-    run_tick(&mut connections, &mut world).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_tick(&mut connections, &mut world, &auth).await;
 
     assert_eq!(connections[&1].session, SessionState::Status);
 
@@ -232,7 +233,8 @@ async fn players_see_movement_and_block_changes_only_when_nearby() {
         .inbound
         .push(movement_frame(100.0, 64.0, 100.0, 90.0, 15.0));
 
-    run_tick(&mut connections, &mut world).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_tick(&mut connections, &mut world, &auth).await;
 
     let sender = &connections[&1];
     assert_eq!(sender.position, Some(BlockPos::new(100, 64, 100)));
@@ -276,7 +278,8 @@ async fn players_see_movement_and_block_changes_only_when_nearby() {
         .inbound
         .push(block_change_frame(5, 64, 5, 7));
 
-    run_tick(&mut connections, &mut world).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_tick(&mut connections, &mut world, &auth).await;
 
     assert_eq!(world.block_at(5, 64, 5), Some(7));
 
@@ -328,7 +331,8 @@ async fn login_flow_enters_play_and_sends_framed_chunk() {
     let mut connections = HashMap::new();
     connections.insert(1, conn);
 
-    run_tick(&mut connections, &mut world).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_tick(&mut connections, &mut world, &auth).await;
 
     let conn = &connections[&1];
     assert_eq!(conn.session, SessionState::Play);
@@ -390,7 +394,8 @@ async fn new_joiner_sees_existing_nearby_player_pose() {
     let mut existing_client = TestClient::new(existing_client);
     let mut new_client = TestClient::new(new_client);
 
-    run_tick(&mut connections, &mut world).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_tick(&mut connections, &mut world, &auth).await;
 
     // New player receives LoginSuccess, JoinGame, MapChunk, SpawnPosition,
     // then the existing player's pose snapshot.

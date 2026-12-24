@@ -475,7 +475,8 @@ async fn sharded_network_tick_routes_movement_and_block_changes() {
         .unwrap()
         .inbound
         .push(movement_frame(2.0, 65.0, 0.0));
-    run_sharded_tick(&mut connections, &cluster).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_sharded_tick(&mut connections, &cluster, &auth).await;
     assert_eq!(
         connections.get(&1).unwrap().position,
         Some(BlockPos::new(2, 65, 0))
@@ -516,12 +517,14 @@ async fn sharded_network_tick_routes_movement_and_block_changes() {
         .unwrap()
         .inbound
         .push(block_change_frame(5, 64, 5, 7));
-    run_sharded_tick(&mut connections, &cluster).await;
+    let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_sharded_tick(&mut connections, &cluster, &auth).await;
 
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut block_broadcast = None;
     while Instant::now() < deadline {
-        run_sharded_tick(&mut connections, &cluster).await;
+        let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
+    run_sharded_tick(&mut connections, &cluster, &auth).await;
         if let Some(frame) = client2.next_frame(Duration::from_millis(20)).await
             && frame_packet_id(&frame) == PLAY_BLOCK_CHANGE_ID
         {
