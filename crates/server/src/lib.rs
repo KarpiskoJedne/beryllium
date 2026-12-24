@@ -3,9 +3,11 @@
 #![warn(rust_2018_idioms)]
 
 pub mod auth;
+pub mod combat;
 pub mod config;
 pub mod moderation;
 pub mod modules;
+pub mod physics;
 pub mod plugins;
 pub mod region;
 pub mod status;
