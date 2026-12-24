@@ -3,13 +3,20 @@
 //! Handles server commands like /op, /kick, /ban, /tp, /gamemode, /save, /stop, /help.
 //! Toggleable via BERYLLIUM_MODULE_COMMANDS.
 
-use beryllium_core::EntityId;
+use crate::modules::{Module, ModuleSettings};
 use std::collections::HashMap;
 
 /// A registered command handler.
-type CommandHandler = Box<dyn Fn(&[String]) -> String + Send + Sync>;
+pub struct CommandHandler(Box<dyn Fn(&[String]) -> String + Send + Sync>);
+
+impl std::fmt::Debug for CommandHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandHandler").finish()
+    }
+}
 
 /// Commands module: handles server command processing.
+#[derive(Debug)]
 pub struct CommandsModule {
     enabled: bool,
     commands: HashMap<String, CommandHandler>,
@@ -18,12 +25,28 @@ pub struct CommandsModule {
 impl Default for CommandsModule {
     fn default() -> Self {
         let mut commands = HashMap::new();
-        commands.insert("help".to_string(), Box::new(|_| {
-            "Available commands: /help, /stop, /save, /gamemode, /tp, /kick, /ban, /op".to_string()
-        }));
-        commands.insert("stop".to_string(), Box::new(|_| "Stopping server...".to_string()));
-        commands.insert("save".to_string(), Box::new(|_| "Saving world...".to_string()));
-        commands
+        commands.insert(
+            "help".to_string(),
+            CommandHandler(Box::new(|_: &[String]| -> String {
+                "Available commands: /help, /stop, /save, /gamemode, /tp, /kick, /ban, /op".to_string()
+            })),
+        );
+        commands.insert(
+            "stop".to_string(),
+            CommandHandler(Box::new(|_: &[String]| -> String {
+                "Stopping server...".to_string()
+            })),
+        );
+        commands.insert(
+            "save".to_string(),
+            CommandHandler(Box::new(|_: &[String]| -> String {
+                "Saving world...".to_string()
+            })),
+        );
+        CommandsModule {
+            enabled: false,
+            commands,
+        }
     }
 }
 
@@ -34,7 +57,7 @@ impl CommandsModule {
 
     /// Execute a command by name with arguments.
     pub fn execute(&self, name: &str, args: &[String]) -> Option<String> {
-        self.commands.get(name).map(|handler| handler(args))
+        self.commands.get(name).map(|handler| handler.0(args))
     }
 
     /// Register a custom command.

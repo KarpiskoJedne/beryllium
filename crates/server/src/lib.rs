@@ -15,13 +15,18 @@ pub mod systems;
 pub mod tick;
 pub mod world;
 
+pub use auth::{Authenticator, AuthMode, auth_mode_from_env};
 pub use beryllium_storage::{
     Compression, Storage, StorageConfig, StorageError, StorageFormat, StorageHandle,
 };
-pub use auth::{Authenticator, AuthMode, auth_mode_from_env};
 pub use combat::CombatSystem;
 pub use config::ServerConfig;
-pub use modules::{Module, ModuleRegistry, ModuleSettings, ModuleId, NegotiationResult};
+pub use modules::{
+    ChatModule, CommandsModule, DifficultyModule, GamemodeModule, ContainerInventoryModule,
+    PlayerInventoryModule, BlockLightingModule, SkyLightingModule, Module, ModuleId,
+    ModuleRegistry, ModuleSettings, NegotiationResult, RespawnModule,
+    SandGravelModule, ServerContext,
+};
 pub use physics::PhysicsSystem;
 pub use plugins::PluginRegistry;
 pub use region::{

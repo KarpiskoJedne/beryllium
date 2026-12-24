@@ -6,6 +6,7 @@
 use crate::modules::{Module, ModuleSettings};
 
 /// Player inventory module: handles player inventory management.
+#[derive(Debug)]
 pub struct PlayerInventoryModule {
     enabled: bool,
     max_stack_size: i32,
@@ -45,6 +46,7 @@ impl Module for PlayerInventoryModule {
 }
 
 /// Container inventory module: handles chests, furnaces, droppers, etc.
+#[derive(Debug)]
 pub struct ContainerInventoryModule {
     enabled: bool,
     max_container_size: i32,

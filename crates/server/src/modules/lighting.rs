@@ -6,6 +6,7 @@
 use crate::modules::{Module, ModuleSettings};
 
 /// Sky light module: handles sky light propagation based on time of day.
+#[derive(Debug)]
 pub struct SkyLightingModule {
     enabled: bool,
     max_light_level: u8,
@@ -45,6 +46,7 @@ impl Module for SkyLightingModule {
 }
 
 /// Block light module: handles block light propagation from light sources.
+#[derive(Debug)]
 pub struct BlockLightingModule {
     enabled: bool,
     max_light_level: u8,

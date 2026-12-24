@@ -7,6 +7,7 @@
 use crate::modules::{Module, ModuleSettings};
 
 /// Sand/gravity block module: handles sand, gravel, concrete powder falling.
+#[derive(Debug)]
 pub struct SandGravelModule {
     enabled: bool,
     fall_speed: f64,
@@ -46,6 +47,7 @@ impl Module for SandGravelModule {
 }
 
 /// Fluid module: handles water/lava flow.
+#[derive(Debug)]
 pub struct FluidModule {
     enabled: bool,
     flow_speed: f64,
@@ -85,6 +87,7 @@ impl Module for FluidModule {
 }
 
 /// Fire module: handles fire spread and extinguishing.
+#[derive(Debug)]
 pub struct FireModule {
     enabled: bool,
     spread_chance: f64,

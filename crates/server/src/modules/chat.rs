@@ -3,11 +3,10 @@
 //! Handles player chat messages, formatting, and broadcast to nearby players.
 //! Toggleable via BERYLLIUM_MODULE_CHAT.
 
-use beryllium_core::EntityId;
-use beryllium_net::session::PlayerSession;
 use crate::modules::{Module, ModuleSettings};
 
 /// Chat module: handles player chat messages and broadcast.
+#[derive(Debug)]
 pub struct ChatModule {
     enabled: bool,
     max_message_length: usize,

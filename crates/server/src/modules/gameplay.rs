@@ -6,7 +6,8 @@
 
 use crate::modules::{Module, ModuleSettings};
 
-/// Death module: handles entity death, damage tracking, and death messages.
+/// Death module: handles death, respawn, and damage tracking.
+#[derive(Debug)]
 pub struct DeathModule {
     enabled: bool,
     keep_inventory: bool,
@@ -46,6 +47,7 @@ impl Module for DeathModule {
 }
 
 /// Respawn module: handles player respawn after death.
+#[derive(Debug)]
 pub struct RespawnModule {
     enabled: bool,
     respawn_radius: i32,
@@ -85,6 +87,7 @@ impl Module for RespawnModule {
 }
 
 /// Gamemode module: handles survival/creative/adventure/spectator modes.
+#[derive(Debug)]
 pub struct GamemodeModule {
     enabled: bool,
     default_gamemode: i32,
@@ -124,6 +127,7 @@ impl Module for GamemodeModule {
 }
 
 /// Difficulty module: handles peaceful/easy/normal/hard difficulty.
+#[derive(Debug)]
 pub struct DifficultyModule {
     enabled: bool,
     difficulty: i32,
