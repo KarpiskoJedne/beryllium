@@ -22,9 +22,9 @@ pub use beryllium_storage::{
 pub use combat::CombatSystem;
 pub use config::ServerConfig;
 pub use modules::{
-    ChatModule, CommandsModule, DifficultyModule, GamemodeModule, ContainerInventoryModule,
-    PlayerInventoryModule, BlockLightingModule, SkyLightingModule, Module, ModuleId,
-    ModuleRegistry, ModuleSettings, NegotiationResult, RespawnModule,
+    BanListModule, ChatModule, CommandsModule, DifficultyModule, GamemodeModule,
+    ContainerInventoryModule, PlayerInventoryModule, BlockLightingModule, SkyLightingModule,
+    Module, ModuleId, ModuleRegistry, ModuleSettings, NegotiationResult, RespawnModule,
     SandGravelModule, ServerContext,
 };
 pub use physics::PhysicsSystem;

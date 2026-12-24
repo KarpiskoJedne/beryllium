@@ -8,6 +8,7 @@
 //! Disabled modules cost zero CPU/RAM at runtime — they are never
 //! instantiated and never tick. Hot-reload is supported at runtime.
 
+pub mod banlist;
 pub mod blocks;
 pub mod chat;
 pub mod commands;
@@ -16,6 +17,7 @@ pub mod gameplay;
 pub mod inventory;
 pub mod lighting;
 
+pub use banlist::BanListModule;
 pub use blocks::{SandGravelModule, FluidModule, FireModule};
 pub use chat::ChatModule;
 pub use commands::CommandsModule;
