@@ -8,6 +8,7 @@ estimated region RAM / allocations per tick, and prints/saves a JSON summary.
 Usage:
     cargo build --release --bin beryllium
     python tools/benchmark.py --players 100,500,1500 --duration 15 --ramp-up 5
+    python tools/benchmark.py --players 1,10,100,500,1000,2500,5000 --duration 30 --ramp-up 60
     python tools/benchmark.py --players 50,200 --output benchmarks/results.json
 """
 
