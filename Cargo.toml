@@ -31,6 +31,9 @@ aes = "0.9"
 axum = "0.7"
 serde = { version = "1", features = ["derive"] }
 
+# Configuration (TOML)
+toml = "0.8"
+
 # Storage / compression / io_uring
 lz4_flex = "0.14"
 zstd = { version = "0.14", default-features = false }

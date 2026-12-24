@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod moderation;
+pub mod modules;
 pub mod plugins;
 pub mod region;
 pub mod status;
