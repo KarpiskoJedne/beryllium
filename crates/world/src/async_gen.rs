@@ -4,7 +4,7 @@
 //! ticks. Supports pluggable generation strategies via WorldGen trait.
 
 use crate::chunk::Chunk;
-use crate::world_gen::{WorldGenManager, WorldGenType};
+use crate::world_gen::WorldGenManager;
 use std::sync::Arc;
 use std::thread;
 
@@ -37,12 +37,12 @@ impl AsyncChunkGenerator {
             let generator = Arc::clone(&generator);
             let worker = thread::spawn(move || {
                 loop {
-                    if let Ok(req) = rx.lock().unwrap().recv() {
-                        if let Some(chunk) = generator.generate(req.chunk_x, req.chunk_z) {
-                            let _ = req.reply.send(chunk);
-                        }
-                        // If gen returns None, we don't send anything - chunk stays unloaded
+                    if let Ok(req) = rx.lock().unwrap().recv()
+                        && let Some(chunk) = generator.generate(req.chunk_x, req.chunk_z)
+                    {
+                        let _ = req.reply.send(chunk);
                     }
+                    // If gen returns None, we don't send anything - chunk stays unloaded
                 }
             });
             workers.push(worker);
