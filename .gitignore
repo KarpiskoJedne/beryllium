@@ -42,3 +42,5 @@ __pycache__/
 
 # Opencode tooling (not project source)
 .opencode/
+world/
+target/
