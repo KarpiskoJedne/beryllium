@@ -435,12 +435,8 @@ pub async fn run_sharded_tick_with_scratch(
                     }
                 }
 
-                // Route through the per-region batch forwarder.
-                let region = conn
-                    .position
-                    .map(|pos| proxy.route_position(&pos))
-                    .unwrap_or_else(|| Region::new(0, 0));
-                proxy.batcher_mut().push(region, response);
+                // Enqueue directly to the connection's outbound buffer.
+                conn.enqueue_outbound(response);
             }
 
             if previous_state != SessionState::Play

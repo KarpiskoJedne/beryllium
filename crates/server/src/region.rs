@@ -1816,7 +1816,6 @@ mod tests {
     use super::*;
     use beryllium_core::Region;
     use beryllium_entity::EntityType;
-    use beryllium_world::chunk::Chunk;
 
     fn make_shard() -> RegionShard {
         let region = Region::new(0, 0);
