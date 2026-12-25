@@ -119,6 +119,11 @@ impl MobSpawnManager {
             .map(|c| c.values().sum::<usize>())
             .sum()
     }
+
+    /// Get a reference to all spawn rules.
+    pub fn rules(&self) -> &[SpawnRule] {
+        &self.rules
+    }
 }
 
 impl Default for MobSpawnManager {

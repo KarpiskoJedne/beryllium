@@ -6,6 +6,7 @@
 //! region inbox, and the owning thread pushes `RegionEvent`s into its outbox.
 //! There are no global locks and no shared mutable world.
 
+use crate::combat::{DamageEvent, DamageSource};
 use crate::moderation;
 use crate::systems::{PhysicsResult, run_systems};
 use crate::world::SPAWN_REGION;
@@ -16,14 +17,16 @@ use beryllium_core::queue::BoundedQueue;
 use beryllium_core::region::REGION_SIZE_CHUNKS;
 use beryllium_core::{BlockPos, EntityId, Region};
 use beryllium_entity::{
-    EntityFlags, EntityPool, EntitySoA, EntityType, PathRequest, PathResult, PathfindingWorkerPool,
+    EntityFlags, EntityPool, EntitySoA, EntityType, MobSpawnManager,
+    PathRequest, PathResult, PathfindingWorkerPool,
 };
 use beryllium_protocol::packets::BlockChange;
 use beryllium_storage::{LoadedChunk, StorageError, StorageHandle};
-use beryllium_world::chunk::{CHUNK_DEPTH, CHUNK_WIDTH};
+use beryllium_world::chunk::{CHUNK_DEPTH, CHUNK_HEIGHT, CHUNK_WIDTH};
 use beryllium_world::chunk_pos::{ChunkPos, DirtyChunk};
 use beryllium_world::{Chunk, RegionWorld};
 use bytes::Bytes;
+use rand::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -765,6 +768,14 @@ pub(crate) struct RegionShard {
     view_distance_chunks: i32,
     /// Per-region active mob cap.
     mob_spawn_cap: usize,
+    /// Mob spawn manager: decides what to spawn based on light level and caps.
+    spawn_manager: MobSpawnManager,
+    /// Ticks between automatic mob spawn attempts.
+    spawn_tick_interval: u64,
+    /// Ticks since last spawn attempt.
+    ticks_since_spawn: u64,
+    /// Per-entity health tracking (in HP, 20.0 = full).
+    entity_health: HashMap<EntityId, f64>,
 }
 
 impl RegionShard {
@@ -831,6 +842,10 @@ impl RegionShard {
             max_loaded_chunks,
             view_distance_chunks: config.view_distance_chunks.max(0),
             mob_spawn_cap: config.mob_spawn_cap,
+            spawn_manager: MobSpawnManager::new(),
+            spawn_tick_interval: 20, // ~1 second at 20 TPS
+            ticks_since_spawn: 0,
+            entity_health: HashMap::new(),
         }
     }
 
@@ -873,6 +888,16 @@ impl RegionShard {
         run_systems(self, &mut physics_result);
         let systems_nanos = systems_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let entity_nanos = entity_nanos.saturating_add(systems_nanos);
+
+        // Mob spawning: attempt to spawn mobs in dark loaded chunks.
+        self.ticks_since_spawn = self.ticks_since_spawn.saturating_add(1);
+        if self.ticks_since_spawn >= self.spawn_tick_interval {
+            self.ticks_since_spawn = 0;
+            self.spawn_mobs();
+        }
+
+        // Combat: apply melee damage between nearby entities and process damage.
+        self.combat_tick();
 
         self.tick = self.tick.wrapping_add(1);
 
@@ -1071,23 +1096,57 @@ impl RegionShard {
                             "anti-cheat blocked block change"
                         );
                     }
-                } else if self.world.apply_block_change(
-                    change.x,
-                    change.y,
-                    change.z,
-                    change.block_id,
-                ) {
-                    let center = BlockPos::new(change.x, change.y, change.z);
-                    if self
-                        .outbox
-                        .try_push(RegionEvent::Broadcast {
-                            payload: broadcast,
-                            center,
-                            source_id,
-                        })
-                        .is_err()
-                    {
-                        debug!(region = %self.region, "region outbox full; dropping broadcast");
+                } else {
+                    // Capture old block ID for item drops on break.
+                    let old_block_id = self.world.block_at(change.x, change.y, change.z);
+                    if self.world.apply_block_change(
+                        change.x,
+                        change.y,
+                        change.z,
+                        change.block_id,
+                    ) {
+                        // Item drop: when breaking a block (new id == 0, old id != 0),
+                        // spawn an item entity at the block position.
+                        if change.block_id == 0
+                            && let Some(old_id) = old_block_id
+                            && old_id != 0
+                        {
+                            let drop_position = [
+                                change.x as f64 + 0.5,
+                                change.y as f64 + 0.5,
+                                change.z as f64 + 0.5,
+                            ];
+                            if let Some((entity_id, _slot)) = self.entities.spawn_from_pool(
+                                &mut self.pool,
+                                EntityType::Item,
+                                drop_position,
+                                [0.0; 3],
+                                EntityFlags::NONE,
+                            )
+                                && self
+                                    .outbox
+                                    .try_push(RegionEvent::EntitySpawned { entity_id })
+                                    .is_err()
+                            {
+                                debug!(
+                                    region = %self.region,
+                                    "region outbox full; item drop event lost"
+                                );
+                            }
+                        }
+
+                        let center = BlockPos::new(change.x, change.y, change.z);
+                        if self
+                            .outbox
+                            .try_push(RegionEvent::Broadcast {
+                                payload: broadcast,
+                                center,
+                                source_id,
+                            })
+                            .is_err()
+                        {
+                            debug!(region = %self.region, "region outbox full; dropping broadcast");
+                        }
                     }
                 }
             }
@@ -1494,6 +1553,177 @@ impl RegionShard {
             target,
             waypoints: result.path.len(),
         });
+    }
+
+    /// Attempt to spawn mobs in dark loaded chunks.
+    ///
+    /// Picks random loaded chunks, finds the surface block, checks light
+    /// level against spawn rules, and spawns a mob if all conditions pass.
+    /// Respects the per-region mob spawn cap.
+    fn spawn_mobs(&mut self) {
+        let mut rng = thread_rng();
+        let (origin_x, origin_z) = self.region.chunk_origin();
+
+        let current_mobs = self.entities.count_type(EntityType::Mob);
+        if current_mobs >= self.mob_spawn_cap {
+            return;
+        }
+
+        let remaining_cap = self.mob_spawn_cap - current_mobs;
+        let max_spawns = remaining_cap.min(4);
+
+        for _ in 0..max_spawns {
+            let slot = rng.gen_range(0..REGION_CHUNK_SLOTS);
+            let chunk_x = origin_x + (slot % REGION_SIZE_CHUNKS as usize) as i32;
+            let chunk_z = origin_z + (slot / REGION_SIZE_CHUNKS as usize) as i32;
+
+            let Some(_chunk) = self.world.chunk(chunk_x, chunk_z) else {
+                continue;
+            };
+
+            // Pick a random position in the chunk.
+            let x = chunk_x * CHUNK_WIDTH + rng.gen_range(0..CHUNK_WIDTH);
+            let z = chunk_z * CHUNK_DEPTH + rng.gen_range(0..CHUNK_DEPTH);
+
+            // Find surface block (highest non-air block).
+            let mut surface_y = None;
+                for y in (0..CHUNK_HEIGHT).rev() {
+                    if let Some(block_id) = self.world.block_at(x, y, z)
+                        && block_id != 0
+                    {
+                        surface_y = Some(y);
+                        break;
+                    }
+                }
+
+            let Some(surface_y) = surface_y else {
+                continue;
+            };
+
+            // Spawn position is on top of the surface block.
+            let spawn_y = surface_y + 1;
+            if spawn_y >= CHUNK_HEIGHT {
+                continue;
+            }
+
+            // Simple light check: random light level 0-15.
+            // In a full implementation, this would compute actual sky/block light.
+            let light_level = rng.gen_range(0..16);
+
+            // Pick a random spawn rule matching the light level.
+            let Some(kind) = self
+                .spawn_manager
+                .rules()
+                .iter()
+                .filter(|r| light_level >= r.min_light_level && light_level <= r.max_light_level)
+                .map(|r| r.kind)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .choose(&mut rng)
+            else {
+                continue;
+            };
+
+            if !self.spawn_manager.can_spawn(self.region.x, self.region.z, kind) {
+                self.metrics.record_mob_spawn_rejected();
+                continue;
+            }
+
+            // Spawn the mob.
+            let position = [x as f64 + 0.5, spawn_y as f64 + 0.5, z as f64 + 0.5];
+            if let Some((entity_id, _slot)) = self.entities.spawn_from_pool(
+                &mut self.pool,
+                EntityType::Mob,
+                position,
+                [0.0; 3],
+                EntityFlags::AI_ENABLED | EntityFlags::IN_ACTIVATION_RANGE,
+            ) {
+                self.spawn_manager
+                    .register_spawn(self.region.x, self.region.z, kind);
+                if self
+                    .outbox
+                    .try_push(RegionEvent::EntitySpawned { entity_id })
+                    .is_err()
+                {
+                    debug!(region = %self.region, "region outbox full; spawn event lost");
+                }
+            }
+        }
+    }
+
+    /// Combat tick: ensure all entities have health, apply melee damage between
+    /// nearby players and mobs, and despawn dead entities.
+    fn combat_tick(&mut self) {
+        // Ensure all active entities have health tracked.
+        for slot in 0..self.entities.len() {
+            if !self.entities.is_active(slot) {
+                continue;
+            }
+            let id = self.entities.ids[slot];
+            self.entity_health.entry(id).or_insert(20.0);
+        }
+
+        // Melee combat: players damage nearby mobs.
+        const MELEE_RANGE: f64 = 1.5;
+        const MELEE_DAMAGE: f32 = 4.0;
+
+        let mut damage_events = Vec::new();
+
+        for p_slot in 0..self.entities.len() {
+            if !self.entities.is_active(p_slot)
+                || self.entities.types[p_slot] != EntityType::Player
+            {
+                continue;
+            }
+            let px = self.entities.position.x[p_slot];
+            let py = self.entities.position.y[p_slot];
+            let pz = self.entities.position.z[p_slot];
+
+            for m_slot in 0..self.entities.len() {
+                if !self.entities.is_active(m_slot)
+                    || self.entities.types[m_slot] != EntityType::Mob
+                {
+                    continue;
+                }
+                let mx = self.entities.position.x[m_slot];
+                let my = self.entities.position.y[m_slot];
+                let mz = self.entities.position.z[m_slot];
+
+                let dx = mx - px;
+                let dy = my - py;
+                let dz = mz - pz;
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+
+                if dist_sq <= MELEE_RANGE * MELEE_RANGE {
+                    let mob_id = self.entities.ids[m_slot];
+                    damage_events.push(DamageEvent {
+                        target: mob_id,
+                        source: DamageSource::PlayerAttack,
+                        amount: MELEE_DAMAGE,
+                        source_entity: Some(self.entities.ids[p_slot]),
+                    });
+                }
+            }
+        }
+
+        // Apply damage to entity health.
+        let mut dead_entities = Vec::new();
+        for event in &damage_events {
+            if let Some(hp) = self.entity_health.get_mut(&event.target) {
+                let actual = event.amount.min(*hp as f32);
+                *hp -= actual as f64;
+                if *hp <= 0.0 {
+                    dead_entities.push(event.target);
+                }
+            }
+        }
+
+        // Despawn dead entities.
+        for dead_id in dead_entities {
+            let _ = self.entities.despawn_to_pool(dead_id, &mut self.pool);
+            self.entity_health.remove(&dead_id);
+            debug!(region = %self.region, entity_id = dead_id.value(), "entity died");
+        }
     }
 }
 

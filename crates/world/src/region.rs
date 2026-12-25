@@ -148,6 +148,15 @@ impl RegionWorld {
         victim.map(|(_, x, z)| (x, z))
     }
 
+    /// Iterate over all loaded chunk positions.
+    pub fn iter_chunk_positions(&self) -> Vec<(i32, i32)> {
+        self.world
+            .query::<ChunkPos>()
+            .iter()
+            .map(|(_, pos)| (pos.x, pos.z))
+            .collect()
+    }
+
     /// LRU access stamp of a resident chunk, if loaded.
     pub fn chunk_last_used(&self, chunk_x: i32, chunk_z: i32) -> Option<u64> {
         let entity = self.find_chunk_entity(chunk_x, chunk_z)?;

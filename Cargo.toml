@@ -43,6 +43,9 @@ zstd = { version = "0.14", default-features = false }
 io-uring = "0.7"
 flate2 = "1"
 
+# Random number generation (mob spawning, world gen)
+rand = "0.8"
+
 [profile.release]
 opt-level = 3
 lto = true

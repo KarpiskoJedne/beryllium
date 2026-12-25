@@ -13,7 +13,7 @@ use beryllium_core::{BlockPos, EntityId, PlayerSession};
 use beryllium_protocol::GameProfile;
 use beryllium_protocol::packets::*;
 use beryllium_protocol::{PacketFrame, varint, write_frame};
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 
 /// A framed payload to fan out to other players near `center`.
 #[derive(Debug, Clone)]
@@ -362,6 +362,61 @@ fn dispatch_play(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
                 created_session: None,
             }
         }
+        PLAY_CHAT_SERVERBOUND_ID => {
+            let chat = match Chat::decode(&mut payload) {
+                Some(c) => c,
+                None => {
+                    return unimplemented_response(
+                        SessionState::Play,
+                        "failed to decode chat",
+                    );
+                }
+            };
+
+            // Check if this is a command (starts with /).
+            if chat.message.starts_with('/') {
+                // Command: return as a response to the sender only.
+                let response = ClientboundChat {
+                    message: format!("Command received: {}", chat.message),
+                };
+                let mut buf = BytesMut::new();
+                buf.reserve(64);
+                varint::write_varint(&mut buf, PLAY_CHAT_ID);
+                response.encode(&mut buf);
+                let framed = frame_payload(buf);
+                DispatchResult {
+                    responses: vec![framed],
+                    broadcasts: Vec::new(),
+                    block_changes: Vec::new(),
+                    player_pose: None,
+                    next_state: SessionState::Play,
+                    disconnect: None,
+                    created_session: None,
+                }
+            } else {
+                // Chat: broadcast to nearby players.
+                let response = ClientboundChat {
+                    message: chat.message,
+                };
+                let mut buf = BytesMut::new();
+                buf.reserve(64);
+                varint::write_varint(&mut buf, PLAY_CHAT_ID);
+                response.encode(&mut buf);
+                let framed = frame_payload(buf);
+                DispatchResult {
+                    responses: vec![],
+                    broadcasts: vec![Broadcast {
+                        payload: framed,
+                        center: BlockPos::new(0, 0, 0), // Will be overridden by position
+                    }],
+                    block_changes: Vec::new(),
+                    player_pose: None,
+                    next_state: SessionState::Play,
+                    disconnect: None,
+                    created_session: None,
+                }
+            }
+        }
         _ => unimplemented_response(SessionState::Play, "unexpected play packet"),
     }
 }
@@ -375,6 +430,42 @@ fn unimplemented_response(state: SessionState, reason: &str) -> DispatchResult {
         next_state: state,
         disconnect: Some(format!("unimplemented: {}", reason)),
         created_session: None,
+    }
+}
+
+/// Chat packet (serverbound): contains a JSON chat message.
+#[derive(Debug, Clone)]
+pub struct Chat {
+    pub message: String,
+}
+
+impl Chat {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        varint::write_varint(buf, self.message.len() as i32);
+        buf.extend_from_slice(self.message.as_bytes());
+    }
+
+    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
+        let len = varint::read_varint_advance(buf)? as usize;
+        if buf.len() < len {
+            return None;
+        }
+        let message = std::str::from_utf8(&buf[..len]).ok()?.to_string();
+        buf.advance(len);
+        Some(Self { message })
+    }
+}
+
+/// Clientbound chat packet: sends a chat message to a player.
+#[derive(Debug, Clone)]
+pub struct ClientboundChat {
+    pub message: String,
+}
+
+impl ClientboundChat {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        varint::write_varint(buf, self.message.len() as i32);
+        buf.extend_from_slice(self.message.as_bytes());
     }
 }
 

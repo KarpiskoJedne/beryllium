@@ -20,11 +20,13 @@ pub const PLAY_KEEPALIVE_ID: i32 = 0x00;
 pub const PLAY_MAP_CHUNK_ID: i32 = 0x17;
 pub const PLAY_PLAYER_POSITION_LOOK_ID: i32 = 0x06;
 pub const PLAY_BLOCK_CHANGE_ID: i32 = 0x0B;
+pub const PLAY_CHAT_ID: i32 = 0x02;
 
 /// Packet identifiers for the Play state (serverbound: client → server).
 pub const PLAY_TELEPORT_CONFIRM_ID: i32 = 0x00;
 pub const PLAY_PLAYER_POSITION_ID: i32 = 0x05;
 pub const PLAY_BLOCK_ACTION_ID: i32 = 0x0B;
+pub const PLAY_CHAT_SERVERBOUND_ID: i32 = 0x02;
 
 /// Handshake packet (0x00 in Handshaking state).
 #[derive(Debug, Clone)]

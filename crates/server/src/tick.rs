@@ -169,9 +169,10 @@ pub async fn run_tick(
             }
             if all_applied {
                 for broadcast in result.broadcasts {
+                    let center = conn.position.unwrap_or(broadcast.center);
                     pending.push(PendingBroadcast {
                         payload: broadcast.payload,
-                        center: broadcast.center,
+                        center,
                         sender_id: *id,
                     });
                 }
@@ -526,9 +527,14 @@ pub async fn run_sharded_tick_with_scratch(
 
             if result.block_changes.is_empty() {
                 for broadcast in result.broadcasts {
+                    // Use the sender's position as the broadcast center so
+                    // chat and other player-centered broadcasts reach nearby
+                    // players. Block-change broadcasts use the block position
+                    // (handled in the else branch).
+                    let center = conn.position.unwrap_or(broadcast.center);
                     pending.push(PendingBroadcast {
                         payload: broadcast.payload,
-                        center: broadcast.center,
+                        center,
                         sender_id: *id,
                     });
                 }
