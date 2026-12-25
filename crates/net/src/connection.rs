@@ -11,6 +11,7 @@ use crate::batch::{OUTBOUND_BATCH_CAPACITY, WRITE_BUFFER_INITIAL_CAPACITY};
 use crate::encryption::Cfb8;
 use beryllium_core::PlayerSession;
 use beryllium_protocol::packets::PlayerPositionAndLook;
+use beryllium_protocol::version_registry::ProtocolVersion;
 use beryllium_protocol::{PacketFrame, read_frame};
 use bytes::{Bytes, BytesMut};
 use std::time::{Duration, Instant};
@@ -45,6 +46,9 @@ struct ConnectionCrypto {
 pub struct Connection {
     pub id: u64,
     pub session: super::session::SessionState,
+    /// Detected client protocol version (from the Handshake). `None` until
+    /// the first Handshake packet has been decoded.
+    pub protocol_version: Option<ProtocolVersion>,
     /// Player game session (populated once login completes).
     pub player_session: Option<PlayerSession>,
     /// Last known player block position (for interest-based broadcasting).
@@ -78,6 +82,7 @@ impl Connection {
         Self {
             id,
             session: super::session::SessionState::Handshaking,
+            protocol_version: None,
             player_session: None,
             position: None,
             last_pose: None,

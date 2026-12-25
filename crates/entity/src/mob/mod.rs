@@ -4,10 +4,10 @@
 //! Mobs extend the base Entity component model with AI behavior,
 //! pathfinding, and combat capabilities.
 
-pub mod zombie;
-pub mod skeleton;
 pub mod creeper;
+pub mod skeleton;
 pub mod spider;
+pub mod zombie;
 
 /// Base mob statistics shared across all mob types.
 #[derive(Debug, Clone, Copy)]

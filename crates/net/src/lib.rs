@@ -7,6 +7,7 @@ pub mod connection;
 pub mod dispatcher;
 pub mod encryption;
 pub mod listener;
+pub mod proxy;
 pub mod session;
 
 pub use connection::{Connection, ReadStatus};

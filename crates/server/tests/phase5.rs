@@ -4,6 +4,7 @@
 
 use beryllium_core::{BlockPos, EntityId, PlayerSession, Region};
 use beryllium_entity::EntityFlags;
+use beryllium_net::proxy::Proxy;
 use beryllium_net::{Connection, SessionState};
 use beryllium_protocol::packets::{
     BlockChange, PLAY_BLOCK_ACTION_ID, PLAY_BLOCK_CHANGE_ID, PLAY_PLAYER_POSITION_ID,
@@ -476,7 +477,8 @@ async fn sharded_network_tick_routes_movement_and_block_changes() {
         .inbound
         .push(movement_frame(2.0, 65.0, 0.0));
     let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
-    run_sharded_tick(&mut connections, &cluster, &auth).await;
+    let mut proxy = Proxy::new();
+    run_sharded_tick(&mut connections, &cluster, &mut proxy, &auth).await;
     assert_eq!(
         connections.get(&1).unwrap().position,
         Some(BlockPos::new(2, 65, 0))
@@ -518,13 +520,13 @@ async fn sharded_network_tick_routes_movement_and_block_changes() {
         .inbound
         .push(block_change_frame(5, 64, 5, 7));
     let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
-    run_sharded_tick(&mut connections, &cluster, &auth).await;
+    run_sharded_tick(&mut connections, &cluster, &mut proxy, &auth).await;
 
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut block_broadcast = None;
     while Instant::now() < deadline {
         let auth = |_username: &str| -> Result<String, String> { Ok("test-uuid".to_string()) };
-    run_sharded_tick(&mut connections, &cluster, &auth).await;
+        run_sharded_tick(&mut connections, &cluster, &mut proxy, &auth).await;
         if let Some(frame) = client2.next_frame(Duration::from_millis(20)).await
             && frame_packet_id(&frame) == PLAY_BLOCK_CHANGE_ID
         {

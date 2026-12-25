@@ -7,7 +7,12 @@ use beryllium_core::BlockPos;
 pub struct FleeAI;
 
 impl super::AIBehavior for FleeAI {
-    fn decide(&self, entity_pos: BlockPos, target_pos: Option<BlockPos>, _dt: f64) -> super::AIAction {
+    fn decide(
+        &self,
+        entity_pos: BlockPos,
+        target_pos: Option<BlockPos>,
+        _dt: f64,
+    ) -> super::AIAction {
         if let Some(target) = target_pos {
             let dx = entity_pos.x - target.x;
             let dz = entity_pos.z - target.z;

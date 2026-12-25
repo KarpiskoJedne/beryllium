@@ -272,8 +272,14 @@ mod tests {
     #[test]
     fn world_gen_type_from_str() {
         assert_eq!("flat".parse::<WorldGenType>().unwrap(), WorldGenType::Flat);
-        assert_eq!("noise".parse::<WorldGenType>().unwrap(), WorldGenType::Noise);
-        assert_eq!("biome".parse::<WorldGenType>().unwrap(), WorldGenType::Biome);
+        assert_eq!(
+            "noise".parse::<WorldGenType>().unwrap(),
+            WorldGenType::Noise
+        );
+        assert_eq!(
+            "biome".parse::<WorldGenType>().unwrap(),
+            WorldGenType::Biome
+        );
         assert_eq!("none".parse::<WorldGenType>().unwrap(), WorldGenType::None);
         assert!("invalid".parse::<WorldGenType>().is_err());
     }

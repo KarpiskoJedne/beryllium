@@ -7,19 +7,10 @@
 use crate::modules::{Module, ModuleSettings};
 
 /// Death module: handles death, respawn, and damage tracking.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct DeathModule {
     enabled: bool,
     keep_inventory: bool,
-}
-
-impl Default for DeathModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            keep_inventory: false,
-        }
-    }
 }
 
 impl Module for DeathModule {
@@ -87,19 +78,10 @@ impl Module for RespawnModule {
 }
 
 /// Gamemode module: handles survival/creative/adventure/spectator modes.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct GamemodeModule {
     enabled: bool,
     default_gamemode: i32,
-}
-
-impl Default for GamemodeModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            default_gamemode: 0, // survival
-        }
-    }
 }
 
 impl Module for GamemodeModule {

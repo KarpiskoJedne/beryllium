@@ -90,12 +90,7 @@ mod tests {
 
     #[test]
     fn async_gen_flat_chunk() {
-        let generator = Arc::new(WorldGenManager::new(
-            WorldGenType::Flat,
-            12345,
-            64,
-            1.0,
-        ));
+        let generator = Arc::new(WorldGenManager::new(WorldGenType::Flat, 12345, 64, 1.0));
         let chunk_gen = AsyncChunkGenerator::new(generator, 1);
 
         let rx = chunk_gen.request_chunk(0, 0);
@@ -105,12 +100,7 @@ mod tests {
 
     #[test]
     fn async_gen_none_returns_none() {
-        let generator = Arc::new(WorldGenManager::new(
-            WorldGenType::None,
-            12345,
-            64,
-            1.0,
-        ));
+        let generator = Arc::new(WorldGenManager::new(WorldGenType::None, 12345, 64, 1.0));
         let chunk_gen = AsyncChunkGenerator::new(generator, 1);
 
         let rx = chunk_gen.request_chunk(0, 0);

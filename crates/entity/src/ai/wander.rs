@@ -7,7 +7,12 @@ use beryllium_core::BlockPos;
 pub struct WanderAI;
 
 impl super::AIBehavior for WanderAI {
-    fn decide(&self, _entity_pos: BlockPos, _target_pos: Option<BlockPos>, _dt: f64) -> super::AIAction {
+    fn decide(
+        &self,
+        _entity_pos: BlockPos,
+        _target_pos: Option<BlockPos>,
+        _dt: f64,
+    ) -> super::AIAction {
         super::AIAction::Idle
     }
 }

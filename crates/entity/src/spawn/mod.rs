@@ -3,7 +3,7 @@
 //! Light-based mob spawning: mobs spawn in dark areas based on
 //! per-region mob caps and spawn weights.
 
-use crate::mob::{MobComponent, MobStats, MobType, zombie, skeleton, creeper, spider};
+use crate::mob::{MobComponent, MobStats, MobType, creeper, skeleton, spider, zombie};
 use std::collections::HashMap;
 
 /// Spawn rule for a mob type.

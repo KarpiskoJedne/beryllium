@@ -23,14 +23,24 @@ pub enum AIAction {
 
 /// Trait for AI behaviors.
 pub trait AIBehavior: Send + Sync {
-    fn decide(&self, entity_pos: beryllium_core::BlockPos, target_pos: Option<beryllium_core::BlockPos>, dt: f64) -> AIAction;
+    fn decide(
+        &self,
+        entity_pos: beryllium_core::BlockPos,
+        target_pos: Option<beryllium_core::BlockPos>,
+        dt: f64,
+    ) -> AIAction;
 }
 
 /// Wander AI: randomly move around when idle.
 pub struct WanderAI;
 
 impl AIBehavior for WanderAI {
-    fn decide(&self, _entity_pos: beryllium_core::BlockPos, _target_pos: Option<beryllium_core::BlockPos>, _dt: f64) -> AIAction {
+    fn decide(
+        &self,
+        _entity_pos: beryllium_core::BlockPos,
+        _target_pos: Option<beryllium_core::BlockPos>,
+        _dt: f64,
+    ) -> AIAction {
         AIAction::Idle
     }
 }
@@ -39,7 +49,12 @@ impl AIBehavior for WanderAI {
 pub struct FleeAI;
 
 impl AIBehavior for FleeAI {
-    fn decide(&self, entity_pos: beryllium_core::BlockPos, target_pos: Option<beryllium_core::BlockPos>, _dt: f64) -> AIAction {
+    fn decide(
+        &self,
+        entity_pos: beryllium_core::BlockPos,
+        target_pos: Option<beryllium_core::BlockPos>,
+        _dt: f64,
+    ) -> AIAction {
         if let Some(target) = target_pos {
             let dx = entity_pos.x - target.x;
             let dz = entity_pos.z - target.z;
@@ -58,7 +73,12 @@ impl AIBehavior for FleeAI {
 pub struct FollowPlayerAI;
 
 impl AIBehavior for FollowPlayerAI {
-    fn decide(&self, _entity_pos: beryllium_core::BlockPos, target_pos: Option<beryllium_core::BlockPos>, _dt: f64) -> AIAction {
+    fn decide(
+        &self,
+        _entity_pos: beryllium_core::BlockPos,
+        target_pos: Option<beryllium_core::BlockPos>,
+        _dt: f64,
+    ) -> AIAction {
         if let Some(target) = target_pos {
             AIAction::MoveTowards(target)
         } else {

@@ -156,12 +156,11 @@ impl Authenticator {
     pub fn authenticate(&self, username: &str) -> Result<AuthResult, String> {
         match self.mode {
             AuthMode::Offline => self.offline.authenticate(username),
-            AuthMode::Mojang => {
-                self.mojang
-                    .as_ref()
-                    .ok_or("Mojang auth not available")?
-                    .authenticate(username)
-            }
+            AuthMode::Mojang => self
+                .mojang
+                .as_ref()
+                .ok_or("Mojang auth not available")?
+                .authenticate(username),
             AuthMode::Hybrid => {
                 // Try Mojang first, fall back to offline.
                 if let Some(mojang) = self.mojang.as_ref() {

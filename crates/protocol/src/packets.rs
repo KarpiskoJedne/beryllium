@@ -10,6 +10,7 @@ pub const STATUS_PING_ID: i32 = 0x01;
 /// Packet identifiers for the Login state.
 pub const LOGIN_START_ID: i32 = 0x00;
 pub const LOGIN_SUCCESS_ID: i32 = 0x02;
+pub const GAME_PROFILE_ID: i32 = 0x03;
 /// Packet identifiers for the Configuration state.
 pub const CONFIGURATION_FINISH_ID: i32 = 0x01;
 /// Packet identifiers for the Play state (clientbound: server → client).

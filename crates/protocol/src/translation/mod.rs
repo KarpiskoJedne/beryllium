@@ -116,7 +116,8 @@ impl ProtocolTranslatorManager {
         match self.translators.get(&protocol_version) {
             Some(translator) => translator.decode_clientbound(payload),
             None => TranslationResult::Error(format!(
-                "Unsupported protocol version: {}", protocol_version
+                "Unsupported protocol version: {}",
+                protocol_version
             )),
         }
     }
@@ -130,7 +131,8 @@ impl ProtocolTranslatorManager {
         match self.translators.get(&protocol_version) {
             Some(translator) => translator.encode_clientbound(payload),
             None => TranslationResult::Error(format!(
-                "Unsupported protocol version: {}", protocol_version
+                "Unsupported protocol version: {}",
+                protocol_version
             )),
         }
     }
@@ -144,7 +146,8 @@ impl ProtocolTranslatorManager {
         match self.translators.get(&protocol_version) {
             Some(translator) => translator.decode_serverbound(payload),
             None => TranslationResult::Error(format!(
-                "Unsupported protocol version: {}", protocol_version
+                "Unsupported protocol version: {}",
+                protocol_version
             )),
         }
     }
@@ -158,9 +161,19 @@ impl ProtocolTranslatorManager {
         match self.translators.get(&protocol_version) {
             Some(translator) => translator.encode_serverbound(payload),
             None => TranslationResult::Error(format!(
-                "Unsupported protocol version: {}", protocol_version
+                "Unsupported protocol version: {}",
+                protocol_version
             )),
         }
+    }
+
+    /// Register (or replace) the translator for a protocol version.
+    pub fn register_translator(
+        &mut self,
+        version: ProtocolVersion,
+        translator: Box<dyn ProtocolTranslator>,
+    ) {
+        self.translators.insert(version, translator);
     }
 
     /// Check if a protocol version is supported.

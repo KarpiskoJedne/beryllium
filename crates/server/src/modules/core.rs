@@ -121,6 +121,72 @@ pub enum NegotiationResult {
     MissingDependency { module: &'static str },
 }
 
+/// Macro to declare a simple zero-allocation-when-disabled module.
+///
+/// Usage: `declare_module!(ModuleName, "module_id");`
+///
+/// Generates:
+/// - A struct `ModuleName` with `enabled: bool` (defaults to `false` = disabled, zero cost)
+/// - `Module` impl with `id()`, `is_enabled()`, `set_enabled()`, `configure()`, `on_startup()`
+#[macro_export]
+macro_rules! declare_module {
+    ($name:ident, $id:literal) => {
+        #[derive(Debug, Default)]
+        pub struct $name {
+            enabled: bool,
+        }
+
+        impl $crate::modules::Module for $name {
+            fn id(&self) -> &'static str {
+                $id
+            }
+
+            fn is_enabled(&self) -> bool {
+                self.enabled
+            }
+
+            fn set_enabled(&mut self, enabled: bool) {
+                self.enabled = enabled;
+            }
+
+            fn configure(&mut self, _settings: &$crate::modules::ModuleSettings) {}
+
+            fn on_startup(&mut self, _ctx: &$crate::modules::ServerContext) {
+                tracing::info!(module = $id, "module initialized");
+            }
+        }
+    };
+}
+
+/// Declare a block module.
+///
+/// Usage: `declare_block_module!(BlockStoneModule, "block_stone");`
+#[macro_export]
+macro_rules! declare_block_module {
+    ($name:ident, $id:literal) => {
+        $crate::declare_module!($name, $id);
+    };
+}
+
+/// Declare a mob module.
+///
+/// Usage: `declare_mob_module!(ModuleMobZombie, "mob_zombie");`
+#[macro_export]
+macro_rules! declare_mob_module {
+    ($name:ident, $id:literal) => {
+        $crate::declare_module!($name, $id);
+    };
+}
+
+/// Declare a system module.
+///
+/// Usage: `declare_system_module!(ModuleSystemPhysics, "system_physics");`
+#[macro_export]
+macro_rules! declare_system_module {
+    ($name:ident, $id:literal) => {
+        $crate::declare_module!($name, $id);
+    };
+}
 /// Module registry: tracks loaded modules and handles hot-reload.
 #[derive(Debug, Default)]
 pub struct ModuleRegistry {
@@ -251,10 +317,10 @@ impl ModuleRegistry {
     pub fn block_change_all(&mut self, change: &BlockChange) -> bool {
         let ids: Vec<ModuleId> = self.enabled_ids().collect();
         for id in ids {
-            if let Some(module) = self.modules.get_mut(&id) {
-                if !module.on_block_change(change) {
-                    return false;
-                }
+            if let Some(module) = self.modules.get_mut(&id)
+                && !module.on_block_change(change)
+            {
+                return false;
             }
         }
         true
@@ -330,7 +396,9 @@ mod tests {
     #[test]
     fn module_hot_reload_disable() {
         let mut registry = ModuleRegistry::new();
-        registry.register(Box::new(TestModule::new("test"))).unwrap();
+        registry
+            .register(Box::new(TestModule::new("test")))
+            .unwrap();
         assert!(registry.set_enabled(ModuleId::new("test"), false));
         assert_eq!(registry.enabled_ids().count(), 0);
         assert!(registry.set_enabled(ModuleId::new("test"), true));
@@ -340,7 +408,9 @@ mod tests {
     #[test]
     fn module_startup_and_tick() {
         let mut registry = ModuleRegistry::new();
-        registry.register(Box::new(TestModule::new("test"))).unwrap();
+        registry
+            .register(Box::new(TestModule::new("test")))
+            .unwrap();
         let ctx = ServerContext {
             max_players: 100,
             view_distance: 10,
@@ -350,13 +420,14 @@ mod tests {
         // Tick once - should not panic
         let region = Region::new(0, 0);
         registry.tick_all(&region, 0.05);
-        assert!(true);
     }
 
     #[test]
     fn module_block_change_rejection() {
         let mut registry = ModuleRegistry::new();
-        registry.register(Box::new(TestModule::new("test"))).unwrap();
+        registry
+            .register(Box::new(TestModule::new("test")))
+            .unwrap();
         let change = BlockChange {
             x: 0,
             y: 64,

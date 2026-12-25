@@ -42,12 +42,7 @@ impl PhysicsSystem {
     }
 
     /// Run one physics tick over all entities in the region.
-    pub fn run(
-        &mut self,
-        entities: &mut EntitySoA,
-        world: &RegionWorld,
-        dt: f64,
-    ) -> PhysicsResult {
+    pub fn run(&mut self, entities: &mut EntitySoA, world: &RegionWorld, dt: f64) -> PhysicsResult {
         let mut updated = 0;
         let mut collided = 0;
         let mut total_displacement = 0.0;
@@ -86,7 +81,9 @@ impl PhysicsSystem {
             entities.velocity.vz[slot] = vz;
 
             updated += 1;
-            total_displacement += ((nx - old_pos.0).powi(2) + (ny - old_pos.1).powi(2) + (nz - old_pos.2).powi(2)).sqrt();
+            total_displacement +=
+                ((nx - old_pos.0).powi(2) + (ny - old_pos.1).powi(2) + (nz - old_pos.2).powi(2))
+                    .sqrt();
 
             // Collision with blocks
             let chunk_x = nx.div_euclid(16.0) as i32;
@@ -118,7 +115,9 @@ impl PhysicsSystem {
     /// Get the time since the last physics tick.
     pub fn delta_time(&mut self) -> f64 {
         let now = Instant::now();
-        let dt = self.last_tick.map_or(0.05, |t| now.duration_since(t).as_secs_f64());
+        let dt = self
+            .last_tick
+            .map_or(0.05, |t| now.duration_since(t).as_secs_f64());
         self.last_tick = Some(now);
         dt
     }

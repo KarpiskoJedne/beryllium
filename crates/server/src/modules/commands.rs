@@ -6,8 +6,11 @@
 use crate::modules::{Module, ModuleSettings};
 use std::collections::HashMap;
 
+/// A registered command handler function type.
+type CommandHandlerFn = Box<dyn Fn(&[String]) -> String + Send + Sync>;
+
 /// A registered command handler.
-pub struct CommandHandler(Box<dyn Fn(&[String]) -> String + Send + Sync>);
+pub struct CommandHandler(CommandHandlerFn);
 
 impl std::fmt::Debug for CommandHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,7 +31,8 @@ impl Default for CommandsModule {
         commands.insert(
             "help".to_string(),
             CommandHandler(Box::new(|_: &[String]| -> String {
-                "Available commands: /help, /stop, /save, /gamemode, /tp, /kick, /ban, /op".to_string()
+                "Available commands: /help, /stop, /save, /gamemode, /tp, /kick, /ban, /op"
+                    .to_string()
             })),
         );
         commands.insert(

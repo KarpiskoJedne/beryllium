@@ -4,8 +4,13 @@
 use crate::region::{RegionCluster, RegionEvent, RegionMessage};
 use crate::world::WorldState;
 use beryllium_core::{BlockPos, EntityId, Region};
-use beryllium_net::{Connection, DispatchResult, ReadStatus, dispatch, session::SessionState};
+use beryllium_net::ReadStatus;
+use beryllium_net::connection::Connection;
+use beryllium_net::dispatcher::{DispatchResult, dispatch};
+use beryllium_net::proxy::Proxy;
+use beryllium_net::session::SessionState;
 use beryllium_protocol::packets::*;
+use beryllium_protocol::translation::TranslationResult;
 use beryllium_protocol::{PacketFrame, varint, write_frame};
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
@@ -283,10 +288,11 @@ pub async fn run_tick(
 pub async fn run_sharded_tick(
     connections: &mut HashMap<u64, Connection>,
     cluster: &RegionCluster,
+    proxy: &mut Proxy,
     auth: &dyn Fn(&str) -> Result<String, String>,
 ) {
     let mut scratch = NetworkTickScratch::default();
-    run_sharded_tick_with_scratch(connections, cluster, &mut scratch, auth).await;
+    run_sharded_tick_with_scratch(connections, cluster, proxy, &mut scratch, auth).await;
 }
 
 /// Sharded network tick using caller-owned scratch buffers (zero per-tick
@@ -294,6 +300,7 @@ pub async fn run_sharded_tick(
 pub async fn run_sharded_tick_with_scratch(
     connections: &mut HashMap<u64, Connection>,
     cluster: &RegionCluster,
+    proxy: &mut Proxy,
     scratch: &mut NetworkTickScratch,
     auth: &dyn Fn(&str) -> Result<String, String>,
 ) {
@@ -330,10 +337,48 @@ pub async fn run_sharded_tick_with_scratch(
         }
 
         let mut packets = std::mem::take(&mut conn.inbound);
-        for frame in packets.drain(..) {
+        for mut frame in packets.drain(..) {
             let previous_state = conn.session;
-            let result: DispatchResult =
-                dispatch(conn.session, &frame, online_count, auth);
+
+            // ── Protocol detection on Handshake ──
+            if previous_state == SessionState::Handshaking {
+                let mut payload = &frame.payload[..];
+                if let Some(packet_id) = varint::read_varint_advance(&mut payload)
+                    && packet_id == HANDSHAKE_ID
+                    && let Some(handshake) = Handshake::decode(&mut payload)
+                {
+                    conn.protocol_version = Some(handshake.protocol_version);
+                    debug!(
+                        connection_id = *id,
+                        protocol_version = handshake.protocol_version,
+                        "detected client protocol version"
+                    );
+                }
+            }
+
+            // ── Translate serverbound packet to internal format ──
+            if let Some(version) = conn.protocol_version {
+                match proxy.to_internal(version, &frame.payload) {
+                    TranslationResult::Internal(translated) => {
+                        frame.payload = translated;
+                    }
+                    TranslationResult::Error(e) => {
+                        warn!(
+                            connection_id = *id,
+                            error = %e,
+                            "failed to translate serverbound packet; disconnecting"
+                        );
+                        conn.session = SessionState::Closed;
+                        to_close.push(*id);
+                        break;
+                    }
+                    TranslationResult::Client(_) => {
+                        // Unexpected direction; skip translation.
+                    }
+                }
+            }
+
+            let result: DispatchResult = dispatch(conn.session, &frame, online_count, auth);
 
             if previous_state == SessionState::Play
                 && let Ok(keepalive_id) = decode_keepalive_id(&frame)
@@ -363,8 +408,38 @@ pub async fn run_sharded_tick_with_scratch(
                 break;
             }
 
-            for response in result.responses {
-                conn.enqueue_outbound(response);
+            // ── Translate clientbound responses to client format ──
+            for mut response in result.responses {
+                if let Some(version) = conn.protocol_version {
+                    // Strip the length-prefix VarInt to get [packet_id][body].
+                    let mut body = &response[..];
+                    let _len = varint::read_varint_advance(&mut body);
+                    match proxy.to_client(version, body) {
+                        TranslationResult::Client(translated) => {
+                            // Re-frame with a fresh length prefix.
+                            let mut reframed = BytesMut::new();
+                            write_frame(&mut reframed, &translated);
+                            response = reframed.freeze();
+                        }
+                        TranslationResult::Error(e) => {
+                            warn!(
+                                connection_id = *id,
+                                error = %e,
+                                "failed to translate clientbound response"
+                            );
+                        }
+                        TranslationResult::Internal(_) => {
+                            // Unexpected direction; skip translation.
+                        }
+                    }
+                }
+
+                // Route through the per-region batch forwarder.
+                let region = conn
+                    .position
+                    .map(|pos| proxy.route_position(&pos))
+                    .unwrap_or_else(|| Region::new(0, 0));
+                proxy.batcher_mut().push(region, response);
             }
 
             if previous_state != SessionState::Play
@@ -595,6 +670,18 @@ pub async fn run_sharded_tick_with_scratch(
             conn.session = SessionState::Closed;
             to_close.push(*id);
         }
+    }
+
+    // ── Pass 3.5: flush per-region batches via mTLS channel ──
+    let mut batch_out: Vec<(Region, Bytes)> = Vec::new();
+    proxy.batcher_mut().flush_regions(&mut batch_out);
+    for (region, payload) in batch_out.drain(..) {
+        let _ = proxy.mtls().send(&payload).await;
+        debug!(
+            region = %region,
+            bytes = payload.len(),
+            "flushed batched packets via mTLS channel"
+        );
     }
 
     // ── Pass 4: drop closed connections and remove region entities ──

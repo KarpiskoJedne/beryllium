@@ -6,16 +6,16 @@ pub mod ai;
 pub mod components;
 pub mod mob;
 pub mod pool;
-pub mod spawn;
 pub mod soa;
+pub mod spawn;
 
-pub use ai::{AIAction, AIBehavior, FleeAI, FollowPlayerAI, WanderAI};
 pub use ai::pathfinding::{PathRequest, PathResult, PathfindingWorkerPool};
+pub use ai::{AIAction, AIBehavior, FleeAI, FollowPlayerAI, WanderAI};
 pub use components::{EntityFlagsComponent, EntityTypeComponent, Owner, Position, Velocity};
-pub use mob::{MobAIState, MobComponent, MobStats, MobType, zombie, skeleton, creeper, spider};
+pub use mob::{MobAIState, MobComponent, MobStats, MobType, creeper, skeleton, spider, zombie};
 pub use pool::EntityPool;
-pub use spawn::{create_mob, MobSpawnManager, SpawnRule};
 pub use soa::{EntityFlags, EntitySoA, EntityType, TickStats};
+pub use spawn::{MobSpawnManager, SpawnRule, create_mob};
 
 #[cfg(test)]
 mod tests {

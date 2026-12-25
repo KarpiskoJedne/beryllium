@@ -7,7 +7,8 @@
 
 use beryllium_core::CountingAllocator;
 use beryllium_core::tick::{MS_PER_TICK, TickRate};
-use beryllium_net::{Connection, TcpListener};
+use beryllium_net::Connection;
+use beryllium_net::proxy::{Proxy, ProxyListener};
 use beryllium_server::auth::{Authenticator, auth_mode_from_env};
 use beryllium_server::{
     NetworkTickScratch, RegionCluster, RegionConfig, SPAWN_REGION, ServerConfig,
@@ -71,8 +72,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     let addr = format!("{}:{}", config.bind_address, config.port);
-    let listener = TcpListener::bind(addr.parse::<std::net::SocketAddr>()?).await?;
-    info!("listening on {}", config.port);
+    let proxy_listener = ProxyListener::bind(addr.parse::<std::net::SocketAddr>()?).await?;
+    info!("proxy listening on {}", config.port);
 
     let storage = Storage::open(StorageConfig {
         root: config.world_dir.clone(),
@@ -100,6 +101,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ));
     info!(regions = cluster.len(), "region simulation threads started");
 
+    // Initialize the embedded proxy layer (Phase 25).
+    let mut proxy = Proxy::new();
+    proxy.mtls_mut().handshake().await?;
+    info!("proxy mTLS handshake completed");
+
     // Start the /status HTTP observability endpoint on port 8080.
     let status_cluster = Arc::clone(&cluster);
     let status_addr: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
@@ -122,9 +128,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // Accept connections concurrently with the network tick. `accept`
             // is cancellation-safe, so the tick branch still runs while no
             // clients are connecting.
-            accepted = listener.accept() => {
+            accepted = proxy_listener.accept() => {
                 match accepted {
-                    Ok((stream, peer_addr)) => {
+                    Ok((mut connection, peer_addr)) => {
                         if connections.len() >= config.max_players as usize {
                             warn!(
                                 peer = %peer_addr,
@@ -132,29 +138,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 max_players = config.max_players,
                                 "max players reached; rejecting connection"
                             );
-                            drop(stream);
+                            drop(connection);
                             continue;
                         }
-                        if let Err(e) = stream.set_nodelay(true) {
+                        if let Err(e) = connection.stream.set_nodelay(true) {
                             warn!(%e, "failed to set nodelay");
                         }
                         let id = id_counter.next();
+                        connection.id = id;
                         debug!(connection_id = id, peer = %peer_addr, "accepted connection");
-                        let mut conn = Connection::new(id, stream);
                         if config.online_mode {
                             match config.encryption_key {
-                                Some(key) => conn.enable_encryption(key),
+                                Some(key) => connection.enable_encryption(key),
                                 None => warn!(
                                     connection_id = id,
                                     "online_mode enabled without encryption_key; connection stays unencrypted"
                                 ),
                             }
                         }
-                        connections.insert(id, conn);
+                        connections.insert(id, connection);
                         info!(
                             connection_id = id,
                             player_count = connections.len(),
-                            encrypted = connections[&id].encryption_enabled(),
                             "player connected"
                         );
                     }
@@ -173,6 +178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 run_sharded_tick_with_scratch(
                     &mut connections,
                     &cluster,
+                    &mut proxy,
                     &mut tick_scratch,
                     &auth,
                 )

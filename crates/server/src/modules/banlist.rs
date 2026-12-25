@@ -3,7 +3,9 @@
 //! Tracks banned players and persists them to disk.
 //! Toggleable via BERYLLIUM_MODULE_BANLIST.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
+#[cfg(test)]
+use crate::modules::ModuleSettings;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
@@ -55,7 +57,10 @@ impl Module for BanListModule {
                 }
             }
         }
-        tracing::info!("Ban list module initialized with {} bans", self.banned_players.len());
+        tracing::info!(
+            "Ban list module initialized with {} bans",
+            self.banned_players.len()
+        );
     }
 
     fn on_shutdown(&mut self) {
@@ -114,8 +119,14 @@ mod tests {
     fn ban_list_configure() {
         let mut bl = BanListModule::default();
         let mut settings = ModuleSettings::new();
-        settings.insert("ban_list_path".to_string(), "/tmp/test_banlist.txt".to_string());
+        settings.insert(
+            "ban_list_path".to_string(),
+            "/tmp/test_banlist.txt".to_string(),
+        );
         bl.configure(&settings);
-        assert_eq!(bl.ban_list_path, std::path::Path::new("/tmp/test_banlist.txt"));
+        assert_eq!(
+            bl.ban_list_path,
+            std::path::Path::new("/tmp/test_banlist.txt")
+        );
     }
 }

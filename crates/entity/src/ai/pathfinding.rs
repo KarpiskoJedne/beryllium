@@ -3,8 +3,8 @@
 //! Provides pathfinding requests and results for mob AI.
 //! Pathfinding is offloaded to background worker threads.
 
-use beryllium_core::{BlockPos, EntityId, Region};
 use beryllium_core::queue::BoundedQueue;
+use beryllium_core::{BlockPos, EntityId, Region};
 use std::sync::Arc;
 
 /// A pathfinding request from an entity.
@@ -63,7 +63,9 @@ impl PathfindingWorkerPool {
     }
 
     pub fn submit(&self, request: PathRequest) -> Result<(), String> {
-        self.request_queue.try_push(request).map_err(|_| "queue full".to_string())
+        self.request_queue
+            .try_push(request)
+            .map_err(|_| "queue full".to_string())
     }
 
     pub fn shutdown(self) {

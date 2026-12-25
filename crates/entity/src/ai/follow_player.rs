@@ -7,7 +7,12 @@ use beryllium_core::BlockPos;
 pub struct FollowPlayerAI;
 
 impl super::AIBehavior for FollowPlayerAI {
-    fn decide(&self, _entity_pos: BlockPos, target_pos: Option<BlockPos>, _dt: f64) -> super::AIAction {
+    fn decide(
+        &self,
+        _entity_pos: BlockPos,
+        target_pos: Option<BlockPos>,
+        _dt: f64,
+    ) -> super::AIAction {
         if let Some(target) = target_pos {
             super::AIAction::MoveTowards(target)
         } else {
