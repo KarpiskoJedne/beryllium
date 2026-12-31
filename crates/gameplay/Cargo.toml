@@ -1,0 +1,18 @@
+[package]
+name = "beryllium-gameplay"
+version = "0.1.0"
+edition = "2024"
+description = "Combat, inventory/containers, crafting, redstone, fluids, ticks, status effects"
+license = "AGPL-3.0"
+
+[dependencies]
+beryllium-core = { path = "../core" }
+beryllium-entity = { path = "../entity" }
+beryllium-registry = { path = "../registry" }
+beryllium-world = { path = "../world" }
+beryllium-protocol-codec = { path = "../protocol-codec" }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]

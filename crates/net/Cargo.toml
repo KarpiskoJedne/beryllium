@@ -9,6 +9,7 @@ license = "AGPL-3.0"
 beryllium-core = { path = "../core" }
 beryllium-protocol = { path = "../protocol" }
 aes = { workspace = true }
+flate2 = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 bytes = { workspace = true }

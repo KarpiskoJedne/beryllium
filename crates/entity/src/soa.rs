@@ -54,6 +54,22 @@ pub enum EntityType {
     Projectile,
 }
 
+/// Component storage: entity health (current HP out of max).
+#[derive(Debug, Default)]
+pub struct Health {
+    pub current: Vec<f32>,
+    pub max: Vec<f32>,
+}
+
+impl Health {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            current: Vec::with_capacity(capacity),
+            max: Vec::with_capacity(capacity),
+        }
+    }
+}
+
 /// Bitmask describing per-entity simulation flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct EntityFlags(pub u32);
@@ -114,6 +130,7 @@ pub struct EntitySoA {
     pub types: Vec<EntityType>,
     pub position: Position,
     pub velocity: Velocity,
+    pub health: Health,
     pub flags: Vec<EntityFlags>,
     pub active: Vec<bool>,
     free_slots: Vec<usize>,
@@ -135,6 +152,7 @@ impl EntitySoA {
             types: Vec::new(),
             position: Position::default(),
             velocity: Velocity::default(),
+            health: Health::default(),
             flags: Vec::new(),
             active: Vec::new(),
             free_slots: Vec::new(),
@@ -152,6 +170,7 @@ impl EntitySoA {
             types: Vec::with_capacity(capacity),
             position: Position::with_capacity(capacity),
             velocity: Velocity::with_capacity(capacity),
+            health: Health::with_capacity(capacity),
             flags: Vec::with_capacity(capacity),
             active: Vec::with_capacity(capacity),
             free_slots: Vec::with_capacity(capacity),
@@ -217,7 +236,9 @@ impl EntitySoA {
             + bytes(self.position.z.capacity(), std::mem::size_of::<f64>())
             + bytes(self.velocity.vx.capacity(), std::mem::size_of::<f64>())
             + bytes(self.velocity.vy.capacity(), std::mem::size_of::<f64>())
-            + bytes(self.velocity.vz.capacity(), std::mem::size_of::<f64>());
+            + bytes(self.velocity.vz.capacity(), std::mem::size_of::<f64>())
+            + bytes(self.health.current.capacity(), std::mem::size_of::<f32>())
+            + bytes(self.health.max.capacity(), std::mem::size_of::<f32>());
         // `slot_by_id` stores capacity entries; HashMap overhead is estimated
         // at 2× (key + value) per bucket slot for profiling purposes.
         let map_entry = std::mem::size_of::<EntityId>() + std::mem::size_of::<usize>();
@@ -267,6 +288,43 @@ impl EntitySoA {
         true
     }
 
+    /// Get current and max health for an entity slot.
+    pub fn health_at(&self, slot: usize) -> Option<(f32, f32)> {
+        if slot >= self.ids.len() || !self.active[slot] {
+            return None;
+        }
+        Some((self.health.current[slot], self.health.max[slot]))
+    }
+
+    /// Set health for an entity slot.
+    pub fn set_health(&mut self, slot: usize, current: f32, max: f32) -> bool {
+        if slot >= self.ids.len() || !self.active[slot] {
+            return false;
+        }
+        self.health.current[slot] = current.clamp(0.0, max);
+        self.health.max[slot] = max;
+        true
+    }
+
+    /// Apply damage to an entity slot. Returns new current HP, or None if
+    /// the entity is dead or not found.
+    pub fn take_damage(&mut self, slot: usize, amount: f32) -> Option<f32> {
+        if slot >= self.ids.len() || !self.active[slot] {
+            return None;
+        }
+        let new_hp = (self.health.current[slot] - amount).max(0.0);
+        self.health.current[slot] = new_hp;
+        Some(new_hp)
+    }
+
+    /// Whether an entity slot is dead (health at 0).
+    pub fn is_dead(&self, slot: usize) -> bool {
+        match self.health_at(slot) {
+            None => true,
+            Some((hp, _)) => hp <= 0.0,
+        }
+    }
+
     /// Insert an entity, reusing a freed slot when possible.
     pub fn spawn(
         &mut self,
@@ -291,6 +349,8 @@ impl EntitySoA {
             self.velocity.vz[slot] = vel[2];
             self.flags[slot] = flags;
             self.active[slot] = true;
+            self.health.current[slot] = 20.0;
+            self.health.max[slot] = 20.0;
             slot
         } else {
             if self.ids.len() >= self.max_entities {
@@ -307,6 +367,8 @@ impl EntitySoA {
             self.velocity.vz.push(vel[2]);
             self.flags.push(flags);
             self.active.push(true);
+            self.health.current.push(20.0);
+            self.health.max.push(20.0);
             slot
         };
 

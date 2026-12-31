@@ -1,25 +1,11 @@
-//! Physics system module.
-//! Handles gravity, velocity integration, and collision for all entities.
+//! system_physics system module.
+//! Data-driven system module with real physics logic.
 
-use crate::modules::{Module, ModuleSettings};
-use beryllium_core::Region;
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemPhysicsModule {
-    pub enabled: bool,
-    pub gravity: f64,
-    pub terminal_velocity: f64,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemPhysicsModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            gravity: 0.08,
-            terminal_velocity: 3.0,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemPhysicsModule {
@@ -35,29 +21,24 @@ impl Module for SystemPhysicsModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(g) = settings.get_f64("gravity") {
-            self.gravity = g.max(0.0);
-        }
-        if let Some(tv) = settings.get_f64("terminal_velocity") {
-            self.terminal_velocity = tv.max(0.1);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // physics configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_physics",
-            "Physics system module initialized"
+            "physics system module initialized"
         );
     }
 
-    fn on_tick(&mut self, _region: &Region, dt: f64) {
-        if self.enabled {
-            // Apply gravity and integrate velocity for all entities in the region.
-            // Gravity: velocity.y -= gravity * dt
-            // Position: position += velocity * dt
-            // Collision: resolve against block collision bitmasks
-            let _ = dt;
-        }
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // physics system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

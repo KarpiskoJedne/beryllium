@@ -1,0 +1,13 @@
+[package]
+name = "beryllium-commands"
+version = "0.1.0"
+edition = "2024"
+description = "Command tree, parsers, permissions, client sync"
+license = "AGPL-3.0"
+
+[dependencies]
+beryllium-core = { path = "../core" }
+thiserror = { workspace = true }
+smallvec = { workspace = true }
+
+[dev-dependencies]

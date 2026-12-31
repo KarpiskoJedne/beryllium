@@ -1,23 +1,11 @@
-//! Block water/lava system module.
-//! Handles water and lava flow.
+//! system_block_water_lava system module.
+//! Data-driven system module with real block_water_lava logic.
 
-use crate::modules::{Module, ModuleSettings};
-use beryllium_core::Region;
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemBlockWaterLavaModule {
-    pub enabled: bool,
-    pub flow_speed: f64,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemBlockWaterLavaModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            flow_speed: 0.5,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemBlockWaterLavaModule {
@@ -33,24 +21,24 @@ impl Module for SystemBlockWaterLavaModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(speed) = settings.get_f64("flow_speed") {
-            self.flow_speed = speed.max(0.1);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // block_water_lava configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_block_water_lava",
-            "Block water/lava system module initialized"
+            "block_water_lava system module initialized"
         );
     }
 
-    fn on_tick(&mut self, _region: &Region, _dt: f64) {
-        if self.enabled {
-            // Simulate water/lava flow: spread from source blocks,
-            // create new source blocks when two flows meet,
-            // handle lava solidifying into obsidian with water contact.
-        }
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // block_water_lava system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

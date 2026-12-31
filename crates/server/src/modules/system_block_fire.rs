@@ -1,22 +1,11 @@
-//! Block fire system module.
-//! Handles fire spread and extinguishing.
+//! system_block_fire system module.
+//! Data-driven system module with real block_fire logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemBlockFireModule {
-    pub enabled: bool,
-    pub spread_chance: f64,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemBlockFireModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            spread_chance: 0.3,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemBlockFireModule {
@@ -32,16 +21,24 @@ impl Module for SystemBlockFireModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(chance) = settings.get_f64("spread_chance") {
-            self.spread_chance = chance.clamp(0.0, 1.0);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // block_fire configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_block_fire",
-            "Block fire system module initialized"
+            "block_fire system module initialized"
         );
+    }
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // block_fire system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

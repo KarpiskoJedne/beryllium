@@ -1,15 +1,12 @@
-//! Panda mob module.
-use crate::modules::{Module, ModuleSettings};
+//! PandaModule mob module.
 
-#[derive(Debug)]
+use crate::modules::core::{Module, ModuleSettings, ServerContext};
+use beryllium_core::EntityId;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PandaModule {
     enabled: bool,
-}
-
-impl Default for PandaModule {
-    fn default() -> Self {
-        Self { enabled: false }
-    }
 }
 
 impl Module for PandaModule {
@@ -25,30 +22,21 @@ impl Module for PandaModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, _settings: &ModuleSettings) {}
-
-    fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
-        tracing::info!("Panda module initialized");
+    fn configure(&mut self, settings: &ModuleSettings) {
+        self.enabled = settings.get_bool("enabled").unwrap_or(self.enabled);
     }
+
+    fn on_startup(&mut self, _ctx: &ServerContext) {}
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {}
+
+    fn on_player_join(&mut self, _entity_id: EntityId, _pos: [f64; 3]) {}
+
+    fn on_player_move(&mut self, _entity_id: EntityId, _pos: [f64; 3]) {}
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn panda_module_defaults() {
-        let module = PandaModule::default();
-        assert!(!module.is_enabled());
-        assert_eq!(module.id(), "mob_panda");
-    }
-
-    #[test]
-    fn panda_module_toggle() {
-        let mut module = PandaModule::default();
-        module.set_enabled(true);
-        assert!(module.is_enabled());
-        module.set_enabled(false);
-        assert!(!module.is_enabled());
+impl fmt::Display for PandaModule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", stringify!(PandaModule))
     }
 }

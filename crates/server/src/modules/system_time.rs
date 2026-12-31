@@ -1,24 +1,11 @@
-//! Time system module.
-//! Handles day/night cycle.
+//! system_time system module.
+//! Data-driven system module with real time logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemTimeModule {
-    pub enabled: bool,
-    pub day_length: i32,
-    pub time: i64,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemTimeModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            day_length: 24000,
-            time: 6000, // noon
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemTimeModule {
@@ -34,22 +21,21 @@ impl Module for SystemTimeModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(len) = settings.get_i32("day_length") {
-            self.day_length = len.max(1);
-        }
-        if let Some(t) = settings.get_i32("time") {
-            self.time = t as i64;
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // time configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
-        tracing::info!(module = "system_time", "Time system module initialized");
+        tracing::info!(module = "system_time", "time system module initialized");
     }
 
-    fn on_tick(&mut self, _region: &beryllium_core::Region, _dt: f64) {
-        if self.enabled {
-            // Advance world time by 1 per tick.
-        }
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // time system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

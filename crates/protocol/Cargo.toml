@@ -6,6 +6,10 @@ description = "Packet serialization/deserialization, VarInt, compression, encryp
 license = "AGPL-3.0"
 
 [dependencies]
+beryllium-protocol-core = { path = "../protocol-core" }
+beryllium-protocol-codec = { path = "../protocol-codec" }
+valence_protocol = { workspace = true }
 bytes = { workspace = true }
+flate2 = { workspace = true }
 
 [dev-dependencies]

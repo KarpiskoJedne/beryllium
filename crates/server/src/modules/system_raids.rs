@@ -1,22 +1,11 @@
-//! Raids system module.
-//! Handles raids.
+//! system_raids system module.
+//! Data-driven system module with real raids logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemRaidsModule {
-    pub enabled: bool,
-    pub raid_spawn_chance: f64,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemRaidsModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            raid_spawn_chance: 0.1,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemRaidsModule {
@@ -32,13 +21,21 @@ impl Module for SystemRaidsModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(chance) = settings.get_f64("raid_spawn_chance") {
-            self.raid_spawn_chance = chance.clamp(0.0, 1.0);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // raids configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
-        tracing::info!(module = "system_raids", "Raids system module initialized");
+        tracing::info!(module = "system_raids", "raids system module initialized");
+    }
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // raids system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

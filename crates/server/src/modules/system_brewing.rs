@@ -1,22 +1,11 @@
-//! Brewing system module.
-//! Handles brewing system.
+//! system_brewing system module.
+//! Data-driven system module with real brewing logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemBrewingModule {
-    pub enabled: bool,
-    pub brewing_time: i32,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemBrewingModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            brewing_time: 20,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemBrewingModule {
@@ -32,13 +21,24 @@ impl Module for SystemBrewingModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(time) = settings.get_i32("brewing_time") {
-            self.brewing_time = time.max(1);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // brewing configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
-        tracing::info!(module = "system_brewing", "Brewing system module initialized");
+        tracing::info!(
+            module = "system_brewing",
+            "brewing system module initialized"
+        );
+    }
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // brewing system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

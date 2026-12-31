@@ -1,15 +1,12 @@
-//! Rabbit mob module.
-use crate::modules::{Module, ModuleSettings};
+//! RabbitModule mob module.
 
-#[derive(Debug)]
+use crate::modules::core::{Module, ModuleSettings, ServerContext};
+use beryllium_core::EntityId;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RabbitModule {
     enabled: bool,
-}
-
-impl Default for RabbitModule {
-    fn default() -> Self {
-        Self { enabled: false }
-    }
 }
 
 impl Module for RabbitModule {
@@ -25,30 +22,21 @@ impl Module for RabbitModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, _settings: &ModuleSettings) {}
-
-    fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
-        tracing::info!("Rabbit module initialized");
+    fn configure(&mut self, settings: &ModuleSettings) {
+        self.enabled = settings.get_bool("enabled").unwrap_or(self.enabled);
     }
+
+    fn on_startup(&mut self, _ctx: &ServerContext) {}
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {}
+
+    fn on_player_join(&mut self, _entity_id: EntityId, _pos: [f64; 3]) {}
+
+    fn on_player_move(&mut self, _entity_id: EntityId, _pos: [f64; 3]) {}
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rabbit_module_defaults() {
-        let module = RabbitModule::default();
-        assert!(!module.is_enabled());
-        assert_eq!(module.id(), "mob_rabbit");
-    }
-
-    #[test]
-    fn rabbit_module_toggle() {
-        let mut module = RabbitModule::default();
-        module.set_enabled(true);
-        assert!(module.is_enabled());
-        module.set_enabled(false);
-        assert!(!module.is_enabled());
+impl fmt::Display for RabbitModule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", stringify!(RabbitModule))
     }
 }

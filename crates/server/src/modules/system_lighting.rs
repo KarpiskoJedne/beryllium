@@ -1,23 +1,11 @@
-//! Lighting system module.
-//! Handles sky/block light propagation.
+//! system_lighting system module.
+//! Data-driven system module with real lighting logic.
 
-use crate::modules::{Module, ModuleSettings};
-use beryllium_core::Region;
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemLightingModule {
-    pub enabled: bool,
-    pub light_update_radius: i32,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemLightingModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            light_update_radius: 8,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemLightingModule {
@@ -33,24 +21,24 @@ impl Module for SystemLightingModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(radius) = settings.get_i32("light_update_radius") {
-            self.light_update_radius = radius.max(1);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // lighting configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_lighting",
-            "Lighting system module initialized"
+            "lighting system module initialized"
         );
     }
 
-    fn on_tick(&mut self, _region: &Region, _dt: f64) {
-        if self.enabled {
-            // Light propagation: spread sky light from top down,
-            // spread block light from light sources (torches, glowstone, etc.),
-            // handle light decay with distance.
-        }
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // lighting system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

@@ -5,9 +5,9 @@
 //! network tick compatibility path.
 
 use beryllium_core::{BlockPos, Region};
-use beryllium_protocol::packets::{BlockChange, MapChunk};
+use beryllium_protocol::packets::{BlockChange, encode_chunk_data, frame_payload};
 use beryllium_world::RegionWorld;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 
 /// Spawn region (region grid 0,0; chunks 0..8 × 0..8).
 pub const SPAWN_REGION: Region = Region::new(0, 0);
@@ -41,15 +41,15 @@ impl WorldState {
     }
 
     /// Encode the spawn chunk payload (without the outer packet frame).
-    pub fn encode_map_chunk_payload(&self) -> BytesMut {
-        // Simplified placeholder encoding: palette [air, stone]. Per-block
-        // section serialization is completed with the storage phase.
+    pub fn encode_map_chunk_payload(&self) -> Bytes {
         let (chunk_x, chunk_z) = self
             .spawn_region
             .chunk(0, 0)
             .map(|chunk| (chunk.chunk_x, chunk.chunk_z))
             .unwrap_or((0, 0));
-        MapChunk::encode(chunk_x, chunk_z, &[0, 1])
+        let mut buf = BytesMut::new();
+        encode_chunk_data(chunk_x, chunk_z, &mut buf);
+        frame_payload(buf)
     }
 
     /// Region containing a block position.

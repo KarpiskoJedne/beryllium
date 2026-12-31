@@ -1,0 +1,14 @@
+[package]
+name = "beryllium-protocol-ir"
+version = "0.1.0"
+edition = "2024"
+description = "Engine-internal events/commands (version-agnostic)"
+license = "AGPL-3.0"
+
+[dependencies]
+beryllium-core = { path = "../core" }
+beryllium-protocol-core = { path = "../protocol-core" }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]

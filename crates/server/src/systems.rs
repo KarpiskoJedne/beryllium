@@ -9,6 +9,7 @@
 //! immutably where possible, mutably only where state changes.
 
 use crate::region::RegionShard;
+use beryllium_core::EntityId;
 use beryllium_entity::EntityFlags;
 use beryllium_world::RegionWorld;
 use beryllium_world::chunk::{CHUNK_DEPTH, CHUNK_HEIGHT, CHUNK_WIDTH};
@@ -215,13 +216,75 @@ pub fn validate_block_change(x: i32, y: i32, z: i32, _block_id: i32, world: &Reg
     world.chunk(chunk_x, chunk_z).is_some()
 }
 
-/// Combat system skeleton: applies PvP damage between nearby entities.
+/// Combat system: applies damage between nearby entities.
 ///
-/// Currently a no-op placeholder; full combat (damage, armor, knockback) is
-/// implemented by checking entity proximity and applying health component
-/// changes in a later iteration.
-pub fn run_combat(_entities: &mut beryllium_entity::EntitySoA) -> usize {
-    0
+/// Entities within `ATTACK_RANGE` blocks deal `DAMAGE_PER_TICK` damage per
+/// tick to each other. Entities at 0 HP are despawned (mobs) or respawned
+/// (players).
+#[allow(clippy::collapsible_if)]
+pub fn run_combat(entities: &mut beryllium_entity::EntitySoA) -> (usize, Vec<EntityId>) {
+    const ATTACK_RANGE: f64 = 3.0;
+    const DAMAGE_PER_TICK: f32 = 1.0;
+
+    let mut damaged = 0usize;
+    let mut dead: Vec<EntityId> = Vec::new();
+
+    let range_sq = ATTACK_RANGE * ATTACK_RANGE;
+
+    // Collect living entities with positions.
+    let mut living: Vec<(usize, EntityId, [f64; 3])> = Vec::new();
+    for slot in 0..entities.len() {
+        if !entities.is_active(slot) {
+            continue;
+        }
+        let Some((hp, _)) = entities.health_at(slot) else {
+            continue;
+        };
+        if hp <= 0.0 {
+            continue;
+        }
+        let Some(pos) = entities.position_at(slot) else {
+            continue;
+        };
+        living.push((slot, entities.ids[slot], pos));
+    }
+
+    // Check pairs for melee damage.
+    for (i, (slot_i, id_i, pos_i)) in living.iter().enumerate() {
+        for (slot_j, id_j, pos_j) in living[i + 1..].iter() {
+            let dx = pos_j[0] - pos_i[0];
+            let dy = pos_j[1] - pos_i[1];
+            let dz = pos_j[2] - pos_i[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if dist_sq >= range_sq {
+                continue;
+            }
+            // Both entities take damage.
+            if let Some(new_hp) = entities.take_damage(*slot_i, DAMAGE_PER_TICK) {
+                damaged += 1;
+                if new_hp <= 0.0 {
+                    dead.push(*id_i);
+                }
+            }
+            if let Some(new_hp) = entities.take_damage(*slot_j, DAMAGE_PER_TICK) {
+                damaged += 1;
+                if new_hp <= 0.0 {
+                    dead.push(*id_j);
+                }
+            }
+        }
+    }
+
+    // Despawn dead mobs; players are respawned by the caller.
+    for id in &dead {
+        if let Some(slot) = entities.slot_of(*id) {
+            if entities.types[slot] == beryllium_entity::EntityType::Mob {
+                let _ = entities.despawn(slot);
+            }
+        }
+    }
+
+    (damaged, dead)
 }
 
 /// Lighting system: dynamic lighting updates for loaded chunks.
@@ -291,11 +354,22 @@ pub(crate) fn run_systems(shard: &mut RegionShard, physics_result: &mut PhysicsR
     // Collision: resolve block-entity and entity-entity overlaps.
     let collision_resolved = run_collision(&mut shard.entities, &shard.world);
 
-    // Combat (placeholder).
-    let _combat_events = run_combat(&mut shard.entities);
+    // Combat: apply damage between nearby entities, handle death/respawn.
+    let (damage_events, dead_ids) = run_combat(&mut shard.entities);
+
+    // Respawn dead players at spawn point.
+    for id in &dead_ids {
+        if let Some(slot) = shard.entities.slot_of(*id)
+            && shard.entities.types[slot] == beryllium_entity::EntityType::Player
+        {
+            shard.entities.set_position(slot, [0.0, 65.0, 0.0]);
+            shard.entities.set_health(slot, 20.0, 20.0);
+        }
+    }
 
     // Lighting (placeholder).
     let _lighting_updates = run_lighting(&mut shard.world);
 
     let _ = collision_resolved;
+    let _ = damage_events;
 }

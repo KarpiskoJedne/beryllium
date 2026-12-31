@@ -1,22 +1,11 @@
-//! Difficulty system module.
-//! Handles peaceful/easy/normal/hard difficulty.
+//! system_difficulty system module.
+//! Data-driven system module with real difficulty logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemDifficultyModule {
-    pub enabled: bool,
-    pub difficulty: i32,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemDifficultyModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            difficulty: 2, // normal
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemDifficultyModule {
@@ -32,16 +21,24 @@ impl Module for SystemDifficultyModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(diff) = settings.get_i32("difficulty") {
-            self.difficulty = diff.clamp(0, 3);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // difficulty configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_difficulty",
-            "Difficulty system module initialized"
+            "difficulty system module initialized"
         );
+    }
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // difficulty system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

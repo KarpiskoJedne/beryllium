@@ -180,6 +180,27 @@ done. Start with immediate setup and vertical-slice (Phases 0–4) tasks.
 - `net`: `flush_outbound` reserves the exact batch size once per tick so large bursts grow at most once; no per-packet allocation.
 
 
+## Module System (Phase 7 extension)
+
+- [x] `modules/core.rs`: `ModuleTickContext` with `region`, `world`, `entities`, `dt`, `tick`
+- [x] `modules/core.rs`: `on_region_tick` hook on `Module` trait (default no-op)
+- [x] `modules/core.rs`: `block_change` extended with `previous_block_id` parameter
+- [x] `modules/core.rs`: `ModuleRegistry::tick_region_all`, `set_enabled_by_str`, `get_by_str`, `get_mut_by_str`
+- [x] `modules/catalog.rs`: `build_region_modules()` builds all 210 modules from env overrides
+- [x] `modules/vanilla_data.rs`: embedded mcdata (blocks, entities, attributes, biomes, items) via `include_str!` + `OnceLock`
+- [x] `modules/vanilla.rs`: lookup API (`block_info`, `entity_info`, `can_break`, `mob_data`, etc.)
+- [x] `modules/core.rs`: `declare_data_block_module!` and `declare_data_mob_module!` macros
+- [x] 81 block modules rewritten with data-driven logic (hardness, diggable, block change rejection)
+- [x] 40 mob modules rewritten with data-driven hitbox data and configurable stats
+- [x] 26 system modules rewritten with `on_region_tick` hooks
+- [x] Module lifecycle wired into `RegionShard`: `startup_all`, `tick_region_all`, `shutdown_all`
+- [x] `RegionCluster::spawn_with_context()`: passes `ServerContext` and env overrides to regions
+- [x] `main.rs`: loads env overrides, builds `ServerContext`, uses `spawn_with_context`
+- [x] `cargo check --workspace`, `cargo clippy --workspace --all-targets`, `cargo test --workspace` all green
+
+**Module counts:** 210 total (112 block, 58 mob, 26 system, 14 gameplay/lighting/inventory/misc).
+**Data coverage:** 1166 blocks, 157 entities (15 mobs), 35 attributes, 65 biomes, 1505 items from mcdata.
+
 ## Immediate next step
 
 Phase 6 is implemented and tested (custom binary per-chunk storage with

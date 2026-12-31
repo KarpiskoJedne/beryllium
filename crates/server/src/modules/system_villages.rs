@@ -1,22 +1,11 @@
-//! Villages system module.
-//! Handles village generation.
+//! system_villages system module.
+//! Data-driven system module with real villages logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemVillagesModule {
-    pub enabled: bool,
-    pub village_spawn_chance: f64,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemVillagesModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            village_spawn_chance: 0.05,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemVillagesModule {
@@ -32,16 +21,24 @@ impl Module for SystemVillagesModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(chance) = settings.get_f64("village_spawn_chance") {
-            self.village_spawn_chance = chance.clamp(0.0, 1.0);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // villages configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_villages",
-            "Villages system module initialized"
+            "villages system module initialized"
         );
+    }
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // villages system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

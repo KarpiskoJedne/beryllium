@@ -55,3 +55,34 @@ pub struct EntityFlagsComponent {
 pub struct Owner {
     pub owner_id: EntityId,
 }
+
+/// Entity health: current hit points out of max.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Health {
+    pub current: f32,
+    pub max: f32,
+}
+
+impl Health {
+    pub const fn new(max: f32) -> Self {
+        Self { current: max, max }
+    }
+
+    pub fn is_alive(self) -> bool {
+        self.current > 0.0
+    }
+
+    pub fn take_damage(self, amount: f32) -> Self {
+        Self {
+            current: (self.current - amount).max(0.0),
+            max: self.max,
+        }
+    }
+
+    pub fn heal(self, amount: f32) -> Self {
+        Self {
+            current: (self.current + amount).min(self.max),
+            max: self.max,
+        }
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "beryllium-e2e",
+  "private": true,
+  "description": "End-to-end Mineflayer integration test client for Beryllium",
+  "version": "0.1.0",
+  "scripts": {
+    "client": "node mineflayer_client.js"
+  },
+  "dependencies": {
+    "mineflayer": "^4.39.1"
+  }
+}

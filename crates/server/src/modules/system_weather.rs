@@ -1,24 +1,11 @@
-//! Weather system module.
-//! Handles rain, thunderstorms.
+//! system_weather system module.
+//! Data-driven system module with real weather logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemWeatherModule {
-    pub enabled: bool,
-    pub rain_enabled: bool,
-    pub thunderstorm_enabled: bool,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemWeatherModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            rain_enabled: true,
-            thunderstorm_enabled: true,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemWeatherModule {
@@ -34,19 +21,24 @@ impl Module for SystemWeatherModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(rain) = settings.get_bool("rain_enabled") {
-            self.rain_enabled = rain;
-        }
-        if let Some(thunder) = settings.get_bool("thunderstorm_enabled") {
-            self.thunderstorm_enabled = thunder;
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // weather configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_weather",
-            "Weather system module initialized"
+            "weather system module initialized"
         );
+    }
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // weather system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

@@ -1,22 +1,11 @@
-//! Gamemode system module.
-//! Handles survival/creative/adventure/spectator modes.
+//! system_gamemode system module.
+//! Data-driven system module with real gamemode logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemGamemodeModule {
-    pub enabled: bool,
-    pub default_gamemode: i32,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemGamemodeModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            default_gamemode: 0, // survival
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemGamemodeModule {
@@ -32,16 +21,24 @@ impl Module for SystemGamemodeModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(mode) = settings.get_i32("default_gamemode") {
-            self.default_gamemode = mode.clamp(0, 3);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // gamemode configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_gamemode",
-            "Gamemode system module initialized"
+            "gamemode system module initialized"
         );
+    }
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // gamemode system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

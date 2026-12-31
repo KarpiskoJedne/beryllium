@@ -1,0 +1,15 @@
+[package]
+name = "beryllium-worldgen"
+version = "0.1.0"
+edition = "2024"
+description = "Noise/terrain, biomes, structures, carvers, decorators"
+license = "AGPL-3.0"
+
+[dependencies]
+beryllium-core = { path = "../core" }
+beryllium-registry = { path = "../registry" }
+beryllium-world = { path = "../world" }
+rand = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]

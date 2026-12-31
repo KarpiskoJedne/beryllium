@@ -1,17 +1,19 @@
 //! Server simulation tick: poll connections, dispatch packets, update the
 //! world, fan out interest-filtered broadcasts, and flush once per connection.
+//!
+//! Only Minecraft 26.4.1 (protocol 779) is supported. Multi-version support
+//! (ViaVersion / ViaBackwards) has been removed.
 
 use crate::region::{RegionCluster, RegionEvent, RegionMessage};
 use crate::world::WorldState;
 use beryllium_core::{BlockPos, EntityId, Region};
+use beryllium_gameplay::inventory::{Container, ContainerManager};
 use beryllium_net::ReadStatus;
 use beryllium_net::connection::Connection;
-use beryllium_net::dispatcher::{DispatchResult, dispatch};
-use beryllium_net::proxy::Proxy;
+use beryllium_net::dispatcher::{dispatch, uuid_string_to_bytes};
 use beryllium_net::session::SessionState;
 use beryllium_protocol::packets::*;
-use beryllium_protocol::translation::TranslationResult;
-use beryllium_protocol::{PacketFrame, varint, write_frame};
+use beryllium_protocol::{PacketFrame, read_varint_advance, write_varint};
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
 use tracing::{debug, info, warn};
@@ -34,10 +36,6 @@ struct PendingBroadcast {
 }
 
 /// Reusable per-loop scratch buffers for the sharded network tick.
-///
-/// Keeping these vectors alive across ticks removes the transient
-/// `to_close`/`pending`/`joined` allocations from the steady-state network
-/// loop; capacities grow to the observed player count once and are retained.
 #[derive(Debug, Default)]
 pub struct NetworkTickScratch {
     to_close: Vec<u64>,
@@ -55,13 +53,18 @@ pub fn within_interest(center: BlockPos, observer: BlockPos, view_distance: u8) 
     dx * dx + dy * dy + dz * dz <= radius * radius
 }
 
+/// Encode a `Destroy Entities` packet (listing entity IDs to remove).
+pub(crate) fn encode_destroy_entities(entity_ids: &[i32]) -> Bytes {
+    let mut buf = BytesMut::new();
+    write_varint(&mut buf, PLAY_ENTITIES_DESTROY_ID);
+    write_varint(&mut buf, entity_ids.len() as i32);
+    for &id in entity_ids {
+        write_varint(&mut buf, id);
+    }
+    frame_payload(buf)
+}
+
 /// Run one simulation tick over all connected players and the world.
-///
-/// 1. Poll every socket without blocking; decode and dispatch packets.
-/// 2. Apply movement / block changes to session and world state.
-/// 3. Fan out movement and block updates only to nearby players (shared
-///    reference-counted `Bytes`, no per-recipient serialization).
-/// 4. Send KeepAlive when due and flush each connection once.
 pub async fn run_tick(
     connections: &mut HashMap<u64, Connection>,
     world: &mut WorldState,
@@ -70,8 +73,8 @@ pub async fn run_tick(
     let mut to_close: Vec<u64> = Vec::new();
     let mut pending: Vec<PendingBroadcast> = Vec::new();
     let mut joined: Vec<u64> = Vec::new();
+    let mut container_managers: HashMap<u64, ContainerManager> = HashMap::new();
 
-    // ── Pass 1: poll sockets, decode, dispatch ──
     let online_count = connections.len() as u32;
     for (id, conn) in connections.iter_mut() {
         match conn.poll_read_and_decode() {
@@ -94,19 +97,10 @@ pub async fn run_tick(
             continue;
         }
 
-        // Take the Vec (retaining its capacity), process all frames, then put
-        // it back so the connection's decode queue does not reallocate.
         let mut packets = std::mem::take(&mut conn.inbound);
         for frame in packets.drain(..) {
             let previous_state = conn.session;
             let result = dispatch(conn.session, &frame, online_count, auth);
-
-            // KeepAlive responses are matched on the connection.
-            if previous_state == SessionState::Play
-                && let Ok(keepalive_id) = decode_keepalive_id(&frame)
-            {
-                conn.handle_keepalive_response(keepalive_id);
-            }
 
             conn.session = result.next_state;
 
@@ -127,22 +121,35 @@ pub async fn run_tick(
                 break;
             }
 
-            // Send direct responses first (e.g. Join Game) before Play-entry
-            // payloads (MapChunk, spawn position).
             for response in result.responses {
                 conn.enqueue_outbound(response);
             }
 
-            // Transition to Play: send the spawn chunk + spawn position.
             if previous_state != SessionState::Play
                 && conn.session == SessionState::Play
                 && !conn.chunk_sent
             {
                 enter_play(conn, world);
+
+                let mgr = container_managers.entry(*id).or_default();
+                let inv = Container::player(mgr.next_id);
+                let container_id = mgr.open(inv);
+
+                let open_buf = beryllium_gameplay::inventory::encode_container_open(
+                    mgr.get(container_id).unwrap(),
+                    "Inventory",
+                );
+                conn.enqueue_outbound(frame_payload(open_buf));
+
+                let content_buf = beryllium_gameplay::inventory::encode_container_content(
+                    container_id,
+                    mgr.get(container_id).unwrap(),
+                );
+                conn.enqueue_outbound(frame_payload(content_buf));
+
                 joined.push(*id);
             }
 
-            // Movement updates the sender's tracked position and pose.
             if let Some(pose) = result.player_pose {
                 let pos = pose_to_block_pos(&pose);
                 conn.position = Some(pos);
@@ -152,19 +159,10 @@ pub async fn run_tick(
                 }
             }
 
-            // Apply block changes in place; only broadcast ones that were
-            // accepted by the world.
             let mut all_applied = true;
             for change in &result.block_changes {
                 if !world.apply_block_change(change) {
                     all_applied = false;
-                    debug!(
-                        connection_id = *id,
-                        x = change.x,
-                        y = change.y,
-                        z = change.z,
-                        "ignored out-of-range block change"
-                    );
                 }
             }
             if all_applied {
@@ -183,7 +181,6 @@ pub async fn run_tick(
         conn.inbound = packets;
     }
 
-    // ── Pass 1.5: sync new joiners with nearby players ──
     for &joined_id in &joined {
         let Some(joined_conn) = connections.get(&joined_id) else {
             continue;
@@ -200,20 +197,15 @@ pub async fn run_tick(
             .map(|s| s.view_distance)
             .unwrap_or(DEFAULT_VIEW_DISTANCE);
 
-        // Existing nearby players see the newcomer.
         pending.push(PendingBroadcast {
             payload: encode_player_pose(&join_pose),
             center: SPAWN_POSITION,
             sender_id: joined_id,
         });
 
-        // The newcomer sees nearby existing players immediately. Other new
-        // joiners in this tick are reached via their own join broadcasts.
         let mut snapshot = Vec::new();
         for (other_id, other) in connections.iter() {
-            if *other_id == joined_id
-                || joined.contains(other_id)
-                || other.session != SessionState::Play
+            if *other_id == joined_id || joined.contains(other_id) || other.session != SessionState::Play
             {
                 continue;
             }
@@ -234,7 +226,6 @@ pub async fn run_tick(
         }
     }
 
-    // ── Pass 2: interest-based fan-out ──
     for broadcast in &pending {
         for (id, conn) in connections.iter_mut() {
             if *id == broadcast.sender_id || conn.session != SessionState::Play {
@@ -249,22 +240,26 @@ pub async fn run_tick(
                 .map(|s| s.view_distance)
                 .unwrap_or(DEFAULT_VIEW_DISTANCE);
             if within_interest(broadcast.center, observer_pos, view_distance) {
-                // Cloning `Bytes` only bumps a reference count: zero-copy fan-out.
                 conn.enqueue_outbound(broadcast.payload.clone());
             }
         }
     }
 
-    // ── Pass 3: KeepAlive + one flush per connection ──
     for (id, conn) in connections.iter_mut() {
         if conn.session == SessionState::Closed {
             continue;
         }
-        if conn.session == SessionState::Play
-            && let Some(keepalive_id) = conn.tick_keepalive()
-        {
-            conn.enqueue_outbound(encode_keepalive(keepalive_id));
-            debug!(connection_id = *id, keepalive_id, "sent keepalive");
+        if conn.session == SessionState::Play {
+            if conn.keepalive_timed_out() {
+                warn!(connection_id = *id, "keepalive timeout; closing connection");
+                conn.session = SessionState::Closed;
+                to_close.push(*id);
+                continue;
+            }
+            if let Some(keepalive_id) = conn.tick_keepalive() {
+                conn.enqueue_outbound(encode_keepalive(keepalive_id));
+                debug!(connection_id = *id, keepalive_id, "sent keepalive");
+            }
         }
 
         if let Err(e) = conn.flush_outbound().await {
@@ -274,34 +269,42 @@ pub async fn run_tick(
         }
     }
 
-    // ── Pass 4: drop closed connections ──
+    let mut despawn_ids: Vec<i32> = Vec::new();
+    for id in to_close.iter() {
+        if let Some(conn) = connections.get(id)
+            && let Some(session) = conn.player_session.as_ref()
+        {
+            despawn_ids.push(session.entity_id.value() as i32);
+        }
+    }
+    if !despawn_ids.is_empty() {
+        let destroy_payload = encode_destroy_entities(&despawn_ids);
+        for conn in connections.values_mut() {
+            if conn.session == SessionState::Play {
+                conn.enqueue_outbound(destroy_payload.clone());
+            }
+        }
+    }
     for id in to_close {
         connections.remove(&id);
+        container_managers.remove(&id);
     }
 }
 
 /// Run one network tick against a region cluster.
-///
-/// Socket polling, dispatch, interest fan-out, KeepAlive and flush stay on the
-/// async network loop. World mutations and entity updates are sent as
-/// lock-free messages to the owning region thread; block-change broadcasts
-/// come back through the region outbox and are fanned out to nearby players.
 pub async fn run_sharded_tick(
     connections: &mut HashMap<u64, Connection>,
     cluster: &RegionCluster,
-    proxy: &mut Proxy,
     auth: &dyn Fn(&str) -> Result<String, String>,
 ) {
     let mut scratch = NetworkTickScratch::default();
-    run_sharded_tick_with_scratch(connections, cluster, proxy, &mut scratch, auth).await;
+    run_sharded_tick_with_scratch(connections, cluster, &mut scratch, auth).await;
 }
 
-/// Sharded network tick using caller-owned scratch buffers (zero per-tick
-/// scratch allocation after warm-up).
+/// Sharded network tick using caller-owned scratch buffers.
 pub async fn run_sharded_tick_with_scratch(
     connections: &mut HashMap<u64, Connection>,
     cluster: &RegionCluster,
-    proxy: &mut Proxy,
     scratch: &mut NetworkTickScratch,
     auth: &dyn Fn(&str) -> Result<String, String>,
 ) {
@@ -314,7 +317,6 @@ pub async fn run_sharded_tick_with_scratch(
     pending.clear();
     joined.clear();
 
-    // ── Pass 1: poll sockets, decode, dispatch ──
     let online_count = connections.len() as u32;
     for (id, conn) in connections.iter_mut() {
         match conn.poll_read_and_decode() {
@@ -333,64 +335,60 @@ pub async fn run_sharded_tick_with_scratch(
             }
         }
 
+        // Send Game Join if it was deferred from the previous tick. This
+        // avoids Game Join arriving in the same TCP segment as Login Success
+        // + Registry Data, which would cause the client to receive a
+        // Play-state packet while still in Configuration state.
+        if conn.session == SessionState::Play && conn.game_join_pending {
+            conn.game_join_pending = false;
+            enter_play_sharded(conn);
+            let entity_id = conn
+                .player_session
+                .as_ref()
+                .map(|session| session.entity_id)
+                .unwrap_or_else(|| EntityId::new(*id));
+            let uuid = conn
+                .player_session
+                .as_ref()
+                .map(|session| uuid_string_to_bytes(&session.uuid))
+                .unwrap_or([0u8; 16]);
+            let spawn_region = Region::from_block(SPAWN_POSITION);
+            let spawn_position = [
+                f64::from(SPAWN_POSITION.x),
+                f64::from(SPAWN_POSITION.y),
+                f64::from(SPAWN_POSITION.z),
+            ];
+            if cluster
+                .send(
+                    spawn_region,
+                    RegionMessage::PlayerEntered {
+                        entity_id,
+                        position: spawn_position,
+                        uuid,
+                    },
+                )
+                .is_err()
+            {
+                debug!(
+                    connection_id = *id,
+                    "spawn region unavailable or inbox full"
+                );
+            }
+            joined.push(*id);
+        }
+
         if conn.inbound.is_empty() {
             continue;
         }
 
         let mut packets = std::mem::take(&mut conn.inbound);
-        for mut frame in packets.drain(..) {
+        for frame in packets.drain(..) {
             let previous_state = conn.session;
-
-            // ── Protocol detection on Handshake ──
-            if previous_state == SessionState::Handshaking {
-                let mut payload = &frame.payload[..];
-                if let Some(packet_id) = varint::read_varint_advance(&mut payload)
-                    && packet_id == HANDSHAKE_ID
-                    && let Some(handshake) = Handshake::decode(&mut payload)
-                {
-                    conn.protocol_version = Some(handshake.protocol_version);
-                    debug!(
-                        connection_id = *id,
-                        protocol_version = handshake.protocol_version,
-                        "detected client protocol version"
-                    );
-                }
-            }
-
-            // ── Translate serverbound packet to internal format ──
-            if let Some(version) = conn.protocol_version {
-                match proxy.to_internal(version, &frame.payload) {
-                    TranslationResult::Internal(translated) => {
-                        frame.payload = translated;
-                    }
-                    TranslationResult::Error(e) => {
-                        warn!(
-                            connection_id = *id,
-                            error = %e,
-                            "failed to translate serverbound packet; disconnecting"
-                        );
-                        conn.session = SessionState::Closed;
-                        to_close.push(*id);
-                        break;
-                    }
-                    TranslationResult::Client(_) => {
-                        // Unexpected direction; skip translation.
-                    }
-                }
-            }
-
-            let result: DispatchResult = dispatch(conn.session, &frame, online_count, auth);
-
-            if previous_state == SessionState::Play
-                && let Ok(keepalive_id) = decode_keepalive_id(&frame)
-            {
-                conn.handle_keepalive_response(keepalive_id);
-            }
+            let result = dispatch(conn.session, &frame, online_count, auth);
 
             conn.session = result.next_state;
 
             if let Some(mut session) = result.created_session {
-                // Use the connection ID as a server-unique player entity ID.
                 session.entity_id = EntityId::new(*id);
                 info!(
                     connection_id = *id,
@@ -409,33 +407,7 @@ pub async fn run_sharded_tick_with_scratch(
                 break;
             }
 
-            // ── Translate clientbound responses to client format ──
-            for mut response in result.responses {
-                if let Some(version) = conn.protocol_version {
-                    // Strip the length-prefix VarInt to get [packet_id][body].
-                    let mut body = &response[..];
-                    let _len = varint::read_varint_advance(&mut body);
-                    match proxy.to_client(version, body) {
-                        TranslationResult::Client(translated) => {
-                            // Re-frame with a fresh length prefix.
-                            let mut reframed = BytesMut::new();
-                            write_frame(&mut reframed, &translated);
-                            response = reframed.freeze();
-                        }
-                        TranslationResult::Error(e) => {
-                            warn!(
-                                connection_id = *id,
-                                error = %e,
-                                "failed to translate clientbound response"
-                            );
-                        }
-                        TranslationResult::Internal(_) => {
-                            // Unexpected direction; skip translation.
-                        }
-                    }
-                }
-
-                // Enqueue directly to the connection's outbound buffer.
+            for response in result.responses {
                 conn.enqueue_outbound(response);
             }
 
@@ -443,34 +415,10 @@ pub async fn run_sharded_tick_with_scratch(
                 && conn.session == SessionState::Play
                 && !conn.chunk_sent
             {
-                enter_play_sharded(conn);
-                let entity_id = conn
-                    .player_session
-                    .as_ref()
-                    .map(|session| session.entity_id)
-                    .unwrap_or_else(|| EntityId::new(*id));
-                let spawn_region = Region::from_block(SPAWN_POSITION);
-                let spawn_position = [
-                    f64::from(SPAWN_POSITION.x),
-                    f64::from(SPAWN_POSITION.y),
-                    f64::from(SPAWN_POSITION.z),
-                ];
-                if cluster
-                    .send(
-                        spawn_region,
-                        RegionMessage::PlayerEntered {
-                            entity_id,
-                            position: spawn_position,
-                        },
-                    )
-                    .is_err()
-                {
-                    debug!(
-                        connection_id = *id,
-                        "spawn region unavailable or inbox full"
-                    );
-                }
-                joined.push(*id);
+                // Defer Game Join to the start of the next tick so it is sent
+                // in a separate TCP segment from Login Success + Registry Data.
+                conn.chunk_sent = true;
+                conn.game_join_pending = true;
             }
 
             if let Some(pose) = result.player_pose {
@@ -491,21 +439,33 @@ pub async fn run_sharded_tick_with_scratch(
 
                 match old_region {
                     Some(old) if old != new_region => {
+                        let uuid = conn
+                            .player_session
+                            .as_ref()
+                            .map(|session| uuid_string_to_bytes(&session.uuid))
+                            .unwrap_or([0u8; 16]);
                         let _ = cluster.send(old, RegionMessage::PlayerLeft { entity_id });
                         let _ = cluster.send(
                             new_region,
                             RegionMessage::PlayerEntered {
                                 entity_id,
                                 position: moved_position,
+                                uuid,
                             },
                         );
                     }
                     None => {
+                        let uuid = conn
+                            .player_session
+                            .as_ref()
+                            .map(|session| uuid_string_to_bytes(&session.uuid))
+                            .unwrap_or([0u8; 16]);
                         let _ = cluster.send(
                             new_region,
                             RegionMessage::PlayerEntered {
                                 entity_id,
                                 position: moved_position,
+                                uuid,
                             },
                         );
                     }
@@ -523,10 +483,6 @@ pub async fn run_sharded_tick_with_scratch(
 
             if result.block_changes.is_empty() {
                 for broadcast in result.broadcasts {
-                    // Use the sender's position as the broadcast center so
-                    // chat and other player-centered broadcasts reach nearby
-                    // players. Block-change broadcasts use the block position
-                    // (handled in the else branch).
                     let center = conn.position.unwrap_or(broadcast.center);
                     pending.push(PendingBroadcast {
                         payload: broadcast.payload,
@@ -535,8 +491,6 @@ pub async fn run_sharded_tick_with_scratch(
                     });
                 }
             } else {
-                // Block actions carry one encoded broadcast per block change;
-                // let the owning region apply and validate the change first.
                 let mut broadcasts = result.broadcasts.into_iter();
                 for change in result.block_changes {
                     let Some(broadcast) = broadcasts.next() else {
@@ -569,25 +523,43 @@ pub async fn run_sharded_tick_with_scratch(
         conn.inbound = packets;
     }
 
-    // ── Pass 1.25: drain region outboxes (validated block broadcasts) ──
     for region in cluster.regions() {
         while let Some(event) = cluster.try_recv_event(region) {
-            if let RegionEvent::Broadcast {
-                payload,
-                center,
-                source_id,
-            } = event
-            {
-                pending.push(PendingBroadcast {
-                    payload,
-                    center,
-                    sender_id: source_id,
-                });
+            match event {
+                RegionEvent::Broadcast { payload, center, source_id } => {
+                    pending.push(PendingBroadcast {
+                        payload,
+                        center,
+                        sender_id: source_id,
+                    });
+                }
+                RegionEvent::EntitySpawned {
+                    entity_id,
+                    uuid,
+                    position,
+                } => {
+                    let center = BlockPos::new(position[0] as i32, position[1] as i32, position[2] as i32);
+                    let mut spawn_buf = BytesMut::new();
+                    encode_entity_spawn(
+                        entity_id.value() as i32,
+                        &uuid,
+                        position[0],
+                        position[1],
+                        position[2],
+                        &mut spawn_buf,
+                    );
+                    let payload = frame_payload(spawn_buf);
+                    pending.push(PendingBroadcast {
+                        payload,
+                        center,
+                        sender_id: entity_id.value(),
+                    });
+                }
+                _ => {}
             }
         }
     }
 
-    // ── Pass 1.5: sync new joiners with nearby players ──
     for &joined_id in joined.iter() {
         let Some(joined_conn) = connections.get(&joined_id) else {
             continue;
@@ -612,9 +584,7 @@ pub async fn run_sharded_tick_with_scratch(
 
         let mut snapshot = Vec::new();
         for (other_id, other) in connections.iter() {
-            if *other_id == joined_id
-                || joined.contains(other_id)
-                || other.session != SessionState::Play
+            if *other_id == joined_id || joined.contains(other_id) || other.session != SessionState::Play
             {
                 continue;
             }
@@ -635,7 +605,6 @@ pub async fn run_sharded_tick_with_scratch(
         }
     }
 
-    // ── Pass 2: interest-based fan-out ──
     for broadcast in pending.iter() {
         for (id, conn) in connections.iter_mut() {
             if *id == broadcast.sender_id || conn.session != SessionState::Play {
@@ -655,16 +624,21 @@ pub async fn run_sharded_tick_with_scratch(
         }
     }
 
-    // ── Pass 3: KeepAlive + one flush per connection ──
     for (id, conn) in connections.iter_mut() {
         if conn.session == SessionState::Closed {
             continue;
         }
-        if conn.session == SessionState::Play
-            && let Some(keepalive_id) = conn.tick_keepalive()
-        {
-            conn.enqueue_outbound(encode_keepalive(keepalive_id));
-            debug!(connection_id = *id, keepalive_id, "sent keepalive");
+        if conn.session == SessionState::Play {
+            if conn.keepalive_timed_out() {
+                warn!(connection_id = *id, "keepalive timeout; closing connection");
+                conn.session = SessionState::Closed;
+                to_close.push(*id);
+                continue;
+            }
+            if let Some(keepalive_id) = conn.tick_keepalive() {
+                conn.enqueue_outbound(encode_keepalive(keepalive_id));
+                debug!(connection_id = *id, keepalive_id, "sent keepalive");
+            }
         }
 
         if let Err(e) = conn.flush_outbound().await {
@@ -674,19 +648,6 @@ pub async fn run_sharded_tick_with_scratch(
         }
     }
 
-    // ── Pass 3.5: flush per-region batches via mTLS channel ──
-    let mut batch_out: Vec<(Region, Bytes)> = Vec::new();
-    proxy.batcher_mut().flush_regions(&mut batch_out);
-    for (region, payload) in batch_out.drain(..) {
-        let _ = proxy.mtls().send(&payload).await;
-        debug!(
-            region = %region,
-            bytes = payload.len(),
-            "flushed batched packets via mTLS channel"
-        );
-    }
-
-    // ── Pass 4: drop closed connections and remove region entities ──
     for &id in to_close.iter() {
         if let Some(conn) = connections.remove(&id)
             && let Some(position) = conn.position
@@ -706,8 +667,7 @@ pub async fn run_sharded_tick_with_scratch(
 /// tracked pose at the spawn point.
 fn enter_play(conn: &mut Connection, world: &WorldState) {
     conn.chunk_sent = true;
-    conn.enqueue_outbound(frame_payload(world.encode_map_chunk_payload()));
-    conn.enqueue_outbound(encode_spawn_position(SPAWN_POSITION));
+    conn.enqueue_outbound(world.encode_map_chunk_payload());
 
     let spawn_pose = PlayerPositionAndLook {
         x: f64::from(SPAWN_POSITION.x),
@@ -716,22 +676,36 @@ fn enter_play(conn: &mut Connection, world: &WorldState) {
         yaw: 0.0,
         pitch: 0.0,
     };
+    conn.enqueue_outbound(encode_player_pose(&spawn_pose));
     conn.position = Some(SPAWN_POSITION);
     conn.last_pose = Some(spawn_pose);
     if let Some(session) = conn.player_session.as_mut() {
         session.position = SPAWN_POSITION;
     }
-    info!(connection_id = conn.id, "sent map chunk and spawn position");
+    info!(connection_id = conn.id, "sent map chunk, spawn position, and player pose");
 }
 
-/// Sharded variant of `enter_play`: uses the static flat spawn chunk payload
-/// owned by the spawn region thread.
+/// Sharded variant of `enter_play`: sends Game Join + Chunk Data + spawn pose.
 fn enter_play_sharded(conn: &mut Connection) {
     conn.chunk_sent = true;
-    let chunk_payload = MapChunk::encode(0, 0, &[0, 1]);
-    conn.enqueue_outbound(frame_payload(chunk_payload));
-    conn.enqueue_outbound(encode_spawn_position(SPAWN_POSITION));
 
+    let entity_id = conn
+        .player_session
+        .as_ref()
+        .map(|session| session.entity_id.value() as i32)
+        .unwrap_or(1);
+
+    // Game Join
+    let mut join_buf = BytesMut::new();
+    encode_game_join(entity_id, &mut join_buf);
+    conn.enqueue_outbound(frame_payload(join_buf));
+
+    // Chunk Data (spawn chunk)
+    let mut chunk_buf = BytesMut::new();
+    encode_chunk_data(0, 0, &mut chunk_buf);
+    conn.enqueue_outbound(frame_payload(chunk_buf));
+
+    // Player Position Look (spawn pose)
     let spawn_pose = PlayerPositionAndLook {
         x: f64::from(SPAWN_POSITION.x),
         y: f64::from(SPAWN_POSITION.y),
@@ -739,12 +713,27 @@ fn enter_play_sharded(conn: &mut Connection) {
         yaw: 0.0,
         pitch: 0.0,
     };
+    conn.enqueue_outbound(encode_player_pose(&spawn_pose));
+
     conn.position = Some(SPAWN_POSITION);
     conn.last_pose = Some(spawn_pose);
     if let Some(session) = conn.player_session.as_mut() {
         session.position = SPAWN_POSITION;
     }
-    info!(connection_id = conn.id, "sent map chunk and spawn position");
+    info!(connection_id = conn.id, "sent game join, chunk data, and spawn pose");
+}
+
+fn encode_player_pose(pose: &PlayerPositionAndLook) -> Bytes {
+    let mut buf = BytesMut::new();
+    write_varint(&mut buf, PLAY_PLAYER_POSITION_LOOK_ID);
+    encode_player_position_look(pose.x, pose.y, pose.z, pose.yaw, pose.pitch, 0, &mut buf);
+    frame_payload(buf)
+}
+
+fn encode_keepalive(id: u64) -> Bytes {
+    let mut buf = BytesMut::new();
+    encode_keepalive_s2c(id, &mut buf);
+    frame_payload(buf)
 }
 
 fn pose_to_block_pos(pose: &PlayerPositionAndLook) -> BlockPos {
@@ -755,57 +744,6 @@ fn pose_to_block_pos(pose: &PlayerPositionAndLook) -> BlockPos {
     )
 }
 
-/// Try to decode a KeepAlive response from a frame (Play state, packet id 0x00).
-fn decode_keepalive_id(frame: &PacketFrame) -> Result<i32, ()> {
-    let mut payload = &frame.payload[..];
-    let packet_id = varint::read_varint_advance(&mut payload).ok_or(())?;
-    if packet_id != PLAY_KEEPALIVE_ID {
-        return Err(());
-    }
-    if payload.len() < 8 {
-        return Err(());
-    }
-    let id = i64::from_be_bytes([
-        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
-        payload[7],
-    ]) as i32;
-    Ok(id)
-}
-
-/// Wrap a payload in a length-prefixed VarInt frame.
-fn frame_payload(payload: BytesMut) -> Bytes {
-    let mut framed = BytesMut::with_capacity(payload.len() + 5);
-    write_frame(&mut framed, &payload);
-    framed.freeze()
-}
-
-fn encode_spawn_position(pos: BlockPos) -> Bytes {
-    let spawn = PlayerSpawnPosition {
-        x: i64::from(pos.x),
-        y: i64::from(pos.y),
-        z: i64::from(pos.z),
-    };
-    let mut buf = BytesMut::with_capacity(32);
-    varint::write_varint(&mut buf, PLAY_SPAWN_POSITION_ID);
-    spawn.encode(&mut buf);
-    frame_payload(buf)
-}
-
-fn encode_player_pose(pose: &PlayerPositionAndLook) -> Bytes {
-    let mut buf = BytesMut::with_capacity(48);
-    varint::write_varint(&mut buf, PLAY_PLAYER_POSITION_LOOK_ID);
-    pose.encode(&mut buf);
-    frame_payload(buf)
-}
-
-fn encode_keepalive(id: i32) -> Bytes {
-    let keepalive = KeepAlive { id };
-    let mut buf = BytesMut::with_capacity(16);
-    varint::write_varint(&mut buf, PLAY_KEEPALIVE_ID);
-    keepalive.encode(&mut buf);
-    frame_payload(buf)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,7 +751,6 @@ mod tests {
     #[test]
     fn interest_respects_view_distance() {
         let origin = BlockPos::new(0, 64, 0);
-        // View distance 2 chunks = 32 blocks.
         assert!(within_interest(BlockPos::new(30, 64, 0), origin, 2));
         assert!(!within_interest(BlockPos::new(33, 64, 0), origin, 2));
     }

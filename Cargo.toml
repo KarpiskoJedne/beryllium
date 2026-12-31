@@ -3,48 +3,89 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/protocol",
+    "crates/protocol-core",
+    "crates/protocol-codec",
+    "crates/protocol-ir",
     "crates/net",
+    "crates/auth",
+    "crates/registry",
     "crates/world",
+    "crates/worldgen",
     "crates/storage",
     "crates/entity",
+    "crates/gameplay",
+    "crates/commands",
+    "crates/i18n",
+    "crates/framework",
     "crates/server",
+    "tools/codegen",
 ]
 
 exclude = [
     # Python tools (not Rust crates)
-    "tools",
+    "tools/sync_mc_data.py",
+    "tools/protocol_sync",
+    "tools/generate_modules.sh",
+    "tools/benchmark.py",
+    "tools/loadtest",
 ]
 
 [workspace.dependencies]
 # Core
 tracing = { version = "0.1", default-features = false, features = ["log"] }
-tracing-subscriber = { version = "0.3", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 
 # Protocol
 bytes = "1"
+valence_protocol = { version = "0.2.0-alpha.1+mc.1.20.1", features = ["encryption"] }
 
 # Network / crypto
 tokio = { version = "1", features = ["full"] }
 aes = "0.9"
+sha1 = "0.10"
 
 # Web / HTTP
 axum = "0.7"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # Configuration (TOML)
 toml = "0.8"
 
 # HTTP client for auth (Mojang session server)
-reqwest = { version = "0.11", default-features = false, features = ["json", "blocking"] }
+reqwest = { version = "0.11", default-features = false, features = ["json", "blocking", "rustls-tls"] }
 
 # Storage / compression / io_uring
 lz4_flex = "0.14"
 zstd = { version = "0.14", default-features = false }
 io-uring = "0.7"
 flate2 = "1"
+zip = "0.6"
 
 # Random number generation (mob spawning, world gen)
 rand = "0.8"
+
+# ECS
+bevy_ecs = "0.14"
+
+# Error handling
+thiserror = "1"
+anyhow = "1"
+
+# Hash collections (hot paths)
+rustc-hash = "2"
+ahash = "0.8"
+smallvec = "1"
+
+# Synchronization (hot paths)
+parking_lot = "0.12"
+
+# Allocators (feature-gated)
+mimalloc = "0.1"
+tikv-jemallocator = "0.6"
+
+# Codegen
+walkdir = "2"
 
 [profile.release]
 opt-level = 3

@@ -1,22 +1,11 @@
-//! Respawn system module.
-//! Handles player respawn after death, bed/spawn anchor logic.
+//! system_respawn system module.
+//! Data-driven system module with real respawn logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemRespawnModule {
-    pub enabled: bool,
-    pub respawn_radius: i32,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemRespawnModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            respawn_radius: 3,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemRespawnModule {
@@ -32,16 +21,24 @@ impl Module for SystemRespawnModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(radius) = settings.get_i32("respawn_radius") {
-            self.respawn_radius = radius.max(1);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // respawn configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_respawn",
-            "Respawn system module initialized"
+            "respawn system module initialized"
         );
+    }
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // respawn system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

@@ -1,25 +1,20 @@
-//! Packet serialization/deserialization, VarInt, compression, encryption, version translation.
+//! Packet serialization/deserialization, VarInt, compression, encryption.
+//!
+//! This crate is a facade that re-exports from `beryllium-protocol-core`
+//! (low-level primitives), `beryllium-protocol-codec` (packet constants and
+//! internal types), and `valence_protocol` (wire packet types and codecs
+//! for Minecraft 26.4.1 / protocol 779).
+//!
+//! Multi-version support (ViaVersion / ViaBackwards) has been removed.
+//! Only protocol 779 (Minecraft 26.4.1) is supported.
 
 #![warn(rust_2018_idioms)]
 
-pub mod framing;
-pub mod packets;
-pub mod translation;
-pub mod translator;
-pub mod varint;
-pub mod version_registry;
+pub use beryllium_protocol_codec::*;
+pub use beryllium_protocol_core::*;
+pub use beryllium_protocol_core::encryption::Cfb8;
 
-pub use framing::{PacketFrame, read_frame, write_frame};
-pub use translation::{ProtocolTranslatorManager, TranslationResult};
-pub use translator::game_profile::{GameProfile, GameProfileProperty};
-pub use translator::{detect_protocol_version, register_all, to_client, to_internal};
-pub use varint::{read_varint, varint_len, write_varint};
-pub use version_registry::{ProtocolVersion, ProtocolVersionRegistry};
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn protocol_compiles() {
-        assert_eq!(1 + 1, 2);
-    }
-}
+pub use valence_protocol::{
+    Decode, Encode, Packet, PacketDecoder, PacketEncoder, VarInt,
+    decode::PacketFrame, CompressionThreshold, MAX_PACKET_SIZE, PROTOCOL_VERSION,
+};

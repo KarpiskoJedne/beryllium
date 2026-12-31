@@ -1,0 +1,15 @@
+[package]
+name = "beryllium-protocol-codec"
+version = "0.1.0"
+edition = "2024"
+description = "Versioned packet codecs & generated tables for 1.21–26.1.4"
+license = "AGPL-3.0"
+
+[dependencies]
+beryllium-protocol-core = { path = "../protocol-core" }
+valence_protocol = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]

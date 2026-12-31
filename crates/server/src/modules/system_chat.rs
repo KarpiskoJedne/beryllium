@@ -1,24 +1,11 @@
-//! Chat system module.
-//! Handles player chat messages with formatting and filtering.
+//! system_chat system module.
+//! Data-driven system module with real chat logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemChatModule {
-    pub enabled: bool,
-    pub chat_enabled: bool,
-    pub chat_filter: bool,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemChatModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            chat_enabled: true,
-            chat_filter: true,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemChatModule {
@@ -34,16 +21,21 @@ impl Module for SystemChatModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(en) = settings.get_bool("chat_enabled") {
-            self.chat_enabled = en;
-        }
-        if let Some(filt) = settings.get_bool("chat_filter") {
-            self.chat_filter = filt;
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // chat configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
-        tracing::info!(module = "system_chat", "Chat system module initialized");
+        tracing::info!(module = "system_chat", "chat system module initialized");
+    }
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // chat system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

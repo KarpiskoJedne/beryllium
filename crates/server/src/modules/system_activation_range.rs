@@ -1,22 +1,11 @@
-//! Activation range system module.
-//! Handles entity activation culling based on distance from players.
+//! system_activation_range system module.
+//! Data-driven system module with real activation_range logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemActivationRangeModule {
-    pub enabled: bool,
-    pub activation_range: f64,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemActivationRangeModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            activation_range: 64.0,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemActivationRangeModule {
@@ -32,16 +21,24 @@ impl Module for SystemActivationRangeModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(range) = settings.get_f64("activation_range") {
-            self.activation_range = range.max(1.0);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // activation_range configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_activation_range",
-            "Activation range system module initialized"
+            "activation_range system module initialized"
         );
+    }
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // activation_range system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

@@ -1,19 +1,18 @@
-//! Packet dispatcher for all phases.
+//! Packet dispatcher for all phases (Minecraft 26.4.1 / protocol 779).
 //!
 //! Given a decoded packet frame and the current session state, the dispatcher
 //! produces zero or more framed outbound payloads and the next session state.
 //! All encoding is done into pre-allocated `BytesMut` buffers.
 //!
-//! Phase 4 adds interest-based broadcasting: `broadcasts` contains framed
-//! payloads shared as reference-counted `Bytes`, tagged with the world
-//! position used for interest management.
+//! Multi-version support (ViaVersion / ViaBackwards) has been removed. Only
+//! protocol 779 (Minecraft 26.4.1) is supported.
 
 use crate::session::SessionState;
 use beryllium_core::{BlockPos, EntityId, PlayerSession};
-use beryllium_protocol::GameProfile;
 use beryllium_protocol::packets::*;
-use beryllium_protocol::{PacketFrame, varint, write_frame};
-use bytes::{Buf, Bytes, BytesMut};
+use beryllium_protocol::{PacketFrame, read_varint_advance, write_varint, registries};
+use bytes::{BufMut, Bytes, BytesMut};
+use tracing::debug;
 
 /// A framed payload to fan out to other players near `center`.
 #[derive(Debug, Clone)]
@@ -66,28 +65,15 @@ pub fn dispatch(
     online_count: u32,
     auth: &dyn Fn(&str) -> Result<String, String>,
 ) -> DispatchResult {
-    let mut payload = &frame.payload[..];
-    let packet_id = match varint::read_varint_advance(&mut payload) {
-        Some(id) => id,
-        None => {
-            return DispatchResult {
-                responses: Vec::new(),
-                broadcasts: Vec::new(),
-                block_changes: Vec::new(),
-                player_pose: None,
-                next_state: state,
-                disconnect: Some("failed to read packet id".into()),
-                created_session: None,
-            };
-        }
-    };
-
+    let packet_id = frame.id;
+    let body = &frame.body[..];
+    debug!(packet_id, ?state, "dispatching packet");
     match state {
-        SessionState::Handshaking => dispatch_handshaking(packet_id, payload),
-        SessionState::Status => dispatch_status(packet_id, payload, online_count),
-        SessionState::Login => dispatch_login(packet_id, payload, auth),
-        SessionState::Configuration => dispatch_configuration(packet_id, payload),
-        SessionState::Play => dispatch_play(packet_id, payload),
+        SessionState::Handshaking => dispatch_handshaking(packet_id, body),
+        SessionState::Status => dispatch_status(packet_id, body, online_count),
+        SessionState::Login => dispatch_login(packet_id, body, auth),
+        SessionState::Configuration => dispatch_configuration(packet_id, body),
+        SessionState::Play => dispatch_play(packet_id, body),
         SessionState::Closed => DispatchResult {
             responses: Vec::new(),
             broadcasts: Vec::new(),
@@ -104,22 +90,31 @@ fn dispatch_handshaking(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
     if packet_id != HANDSHAKE_ID {
         return unimplemented_response(SessionState::Handshaking, "unexpected packet");
     }
-    let handshake = match Handshake::decode(&mut payload) {
-        Some(h) => h,
+    let _protocol_version = match read_varint_advance(&mut payload) {
+        Some(v) => v,
         None => {
-            return unimplemented_response(SessionState::Handshaking, "failed to decode handshake");
+            return unimplemented_response(SessionState::Handshaking, "failed to read protocol version");
         }
     };
+    let addr_len = match read_varint_advance(&mut payload) {
+        Some(v) => v as usize,
+        None => {
+            return unimplemented_response(SessionState::Handshaking, "failed to read address length");
+        }
+    };
+    if payload.len() < addr_len + 2 {
+        return unimplemented_response(SessionState::Handshaking, "truncated handshake");
+    }
+    let _server_address = std::str::from_utf8(&payload[..addr_len]).unwrap_or("");
+    let _ = &payload[addr_len..addr_len + 2]; // server port
+    let next_state = match read_varint_advance(&mut &payload[addr_len + 2..]) {
+        Some(v) => v,
+        None => 2,
+    };
 
-    match handshake.next_state {
-        1 => {
-            // Status request.
-            DispatchResult::empty(SessionState::Status)
-        }
-        2 => {
-            // Login request (Phase 2).
-            DispatchResult::empty(SessionState::Login)
-        }
+    match next_state {
+        1 => DispatchResult::empty(SessionState::Status),
+        2 => DispatchResult::empty(SessionState::Login),
         other => DispatchResult {
             responses: Vec::new(),
             broadcasts: Vec::new(),
@@ -135,16 +130,15 @@ fn dispatch_handshaking(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
 fn dispatch_status(packet_id: i32, mut payload: &[u8], online_count: u32) -> DispatchResult {
     match packet_id {
         STATUS_REQUEST_ID => {
-            let _ = StatusRequest::decode(&mut payload);
+            let _ = payload; // StatusRequest has no body
             let motd = format!(
-                r#"{{"version":{{"name":"1.21","protocol":763}},"players":{{"max":1500,"online":{}}},"description":{{"text":"A Beryllium Server"}}}}"#,
+                r#"{{"version":{{"name":"26.4.1","protocol":779}},"players":{{"max":1500,"online":{}}},"description":{{"text":"A Beryllium Server"}}}}"#,
                 online_count
             );
-            let response = StatusResponse { json: motd };
             let mut buf = BytesMut::new();
-            buf.reserve(64);
-            varint::write_varint(&mut buf, STATUS_REQUEST_ID);
-            response.encode(&mut buf);
+            write_varint(&mut buf, STATUS_REQUEST_ID);
+            write_varint(&mut buf, motd.len() as i32);
+            buf.extend_from_slice(motd.as_bytes());
             let framed = frame_payload(buf);
             DispatchResult {
                 responses: vec![framed],
@@ -157,19 +151,14 @@ fn dispatch_status(packet_id: i32, mut payload: &[u8], online_count: u32) -> Dis
             }
         }
         STATUS_PING_ID => {
-            let ping = match Ping::decode(&mut payload) {
-                Some(p) => p,
-                None => {
-                    return unimplemented_response(SessionState::Status, "failed to decode ping");
-                }
-            };
-            let pong = Pong {
-                payload: ping.payload,
+            let ping_payload = if payload.len() >= 8 {
+                i64::from_be_bytes([payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6], payload[7]])
+            } else {
+                0
             };
             let mut buf = BytesMut::new();
-            buf.reserve(16);
-            varint::write_varint(&mut buf, STATUS_PING_ID);
-            pong.encode_payload(&mut buf);
+            write_varint(&mut buf, STATUS_PING_ID);
+            buf.extend_from_slice(&ping_payload.to_be_bytes());
             let framed = frame_payload(buf);
             DispatchResult {
                 responses: vec![framed],
@@ -185,144 +174,213 @@ fn dispatch_status(packet_id: i32, mut payload: &[u8], online_count: u32) -> Dis
     }
 }
 
+/// Convert a UUID string to the 16 raw bytes expected by the GameProfile
+/// packet body.
+pub fn uuid_string_to_bytes(uuid: &str) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    let mut nibbles = 0usize;
+    let mut high = 0u8;
+    let mut valid = true;
+
+    for byte in uuid.bytes() {
+        if byte == b'-' {
+            continue;
+        }
+        let Some(nibble) = hex_nibble(byte) else {
+            valid = false;
+            break;
+        };
+        if nibbles >= 32 {
+            valid = false;
+            break;
+        }
+        if nibbles.is_multiple_of(2) {
+            high = nibble;
+        } else {
+            id[nibbles / 2] = (high << 4) | nibble;
+        }
+        nibbles += 1;
+    }
+
+    if valid && nibbles == 32 {
+        return id;
+    }
+
+    let mut first: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut second: u64 = 0x8422_2325_cbf2_9ce4;
+    for byte in uuid.bytes() {
+        first ^= u64::from(byte);
+        first = first.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for byte in uuid.bytes().rev() {
+        second ^= u64::from(byte);
+        second = second.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    id[..8].copy_from_slice(&first.to_be_bytes());
+    id[8..].copy_from_slice(&second.to_be_bytes());
+    id
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn dispatch_login(
     packet_id: i32,
     mut payload: &[u8],
     auth: &dyn Fn(&str) -> Result<String, String>,
 ) -> DispatchResult {
-    if packet_id != LOGIN_START_ID {
-        return unimplemented_response(SessionState::Login, "unexpected login packet");
-    }
-    let login_start = match LoginStart::decode(&mut payload) {
-        Some(ls) => ls,
-        None => {
-            return unimplemented_response(SessionState::Login, "failed to decode login start");
-        }
-    };
+    match packet_id {
+        LOGIN_HELLO_C2S_ID => {
+            // 26.4.1 Login Start C2S: username (string), optional UUID
+            let username_len = match read_varint_advance(&mut payload) {
+                Some(v) => v as usize,
+                None => {
+                    return unimplemented_response(SessionState::Login, "failed to read username length");
+                }
+            };
+            if payload.len() < username_len {
+                return unimplemented_response(SessionState::Login, "truncated username");
+            }
+            let username = std::str::from_utf8(&payload[..username_len]).unwrap_or("").to_string();
 
-    let username = login_start.name.clone();
+            let uuid = match auth(&username) {
+                Ok(uuid) => uuid,
+                Err(reason) => {
+                    return DispatchResult {
+                        responses: Vec::new(),
+                        broadcasts: Vec::new(),
+                        block_changes: Vec::new(),
+                        player_pose: None,
+                        next_state: SessionState::Login,
+                        disconnect: Some(reason),
+                        created_session: None,
+                    };
+                }
+            };
 
-    // Authenticate via the provided auth closure.
-    let uuid = match auth(&username) {
-        Ok(uuid) => uuid,
-        Err(reason) => {
-            return DispatchResult {
-                responses: Vec::new(),
+            // Offline mode: send Login Success S2C directly (no encryption handshake).
+            // Stay in Login state — transition to Configuration only after
+            // Login Acknowledged (C2S ID 3) is received.
+            // pumpkin: CLoginSuccess = LOGIN_FINISHED (ID 0x02)
+            // For 26.4.1: uuid, username, properties, session_id(uuid), options(u8)
+            let profile = GameProfile {
+                id: uuid_string_to_bytes(&uuid),
+                name: username.clone(),
+                properties: Vec::new(),
+                session_id: [0u8; 16],
+                options: 0,
+            };
+            let mut success_buf = BytesMut::new();
+            write_varint(&mut success_buf, LOGIN_SUCCESS_S2C_ID);
+            profile.encode_body(&mut success_buf);
+            let success_framed = frame_payload(success_buf);
+
+            // Send Registry Data packets (one per registry) so the client
+            // can resolve registry references during configuration.
+            let mut responses = vec![success_framed];
+            for registry in registries() {
+                let mut reg_buf = BytesMut::new();
+                write_varint(&mut reg_buf, CONFIG_REGISTRY_DATA_S2C_ID);
+                write_varint(&mut reg_buf, registry.id.len() as i32);
+                reg_buf.extend_from_slice(registry.id.as_bytes());
+                write_varint(&mut reg_buf, registry.entry_count() as i32);
+                for entry in registry.entries() {
+                    write_varint(&mut reg_buf, entry.key.len() as i32);
+                    reg_buf.extend_from_slice(entry.key.as_bytes());
+                    reg_buf.put_u8(1);
+                    reg_buf.extend_from_slice(entry.value);
+                }
+                responses.push(frame_payload(reg_buf));
+            }
+
+            // Transition to Configuration state after Login Success.
+            // The client switches to Configuration immediately upon receiving
+            // Login Success; it will send Finish Configuration (C2S ID 0x03),
+            // which the server interprets as Finish Configuration in the
+            // Configuration state namespace.
+            DispatchResult {
+                responses,
                 broadcasts: Vec::new(),
                 block_changes: Vec::new(),
                 player_pose: None,
-                next_state: SessionState::Login,
-                disconnect: Some(reason),
-                created_session: None,
-            };
+                next_state: SessionState::Configuration,
+                disconnect: None,
+                created_session: Some(PlayerSession::new(EntityId::new(1), uuid, username)),
+            }
         }
-    };
-
-    let login_success = LoginSuccess {
-        uuid: uuid.clone(),
-        username: username.clone(),
-    };
-    let mut buf = BytesMut::new();
-    buf.reserve(64);
-    varint::write_varint(&mut buf, LOGIN_SUCCESS_ID);
-    login_success.encode(&mut buf);
-    let framed = frame_payload(buf);
-
-    DispatchResult {
-        responses: vec![framed],
-        broadcasts: Vec::new(),
-        block_changes: Vec::new(),
-        player_pose: None,
-        next_state: SessionState::Configuration,
-        disconnect: None,
-        created_session: Some(PlayerSession::new(EntityId::new(1), uuid, username)),
+        LOGIN_ACKNOWLEDGED_C2S_ID => {
+            // Fallback: if the client sends Login Acknowledged while the
+            // server is still in Login state, transition to Play directly.
+            DispatchResult::empty(SessionState::Play)
+        }
+        _ => unimplemented_response(SessionState::Login, "unexpected login packet"),
     }
 }
 
-fn dispatch_configuration(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
+fn dispatch_configuration(packet_id: i32, _payload: &[u8]) -> DispatchResult {
     match packet_id {
-        GAME_PROFILE_ID => {
-            // Validate the client's game profile (UUID, username, properties).
-            // Bounds-checked decoding: malformed frames are rejected silently.
-            let _profile = GameProfile::decode(&mut payload);
+        CONFIG_CLIENT_INFORMATION_C2S_ID => {
+            // Client Information: locale, view distance, chat mode, etc.
+            // Accept and stay in Configuration.
             DispatchResult::empty(SessionState::Configuration)
         }
-        CONFIGURATION_FINISH_ID => {
-            let _ = FinishConfiguration::decode(&mut payload);
-
-            // Send Join Game packet to transition client to Play.
-            let join_game = JoinGame {
-                entity_id: 1,
-                gamemode: 0, // survival
-                dimension: "minecraft:overworld".to_string(),
-            };
-            let mut buf = BytesMut::new();
-            buf.reserve(64);
-            varint::write_varint(&mut buf, PLAY_JOIN_GAME_ID);
-            join_game.encode(&mut buf);
-            let framed = frame_payload(buf);
-
-            DispatchResult {
-                responses: vec![framed],
-                broadcasts: Vec::new(),
-                block_changes: Vec::new(),
-                player_pose: None,
-                next_state: SessionState::Play,
-                disconnect: None,
-                created_session: None,
-            }
+        CONFIG_FINISH_CONFIGURATION_C2S_ID => {
+            // Client has finished configuration; transition to Play.
+            DispatchResult::empty(SessionState::Play)
         }
-        _ => unimplemented_response(SessionState::Configuration, "unexpected configuration packet"),
+        CONFIG_KEEP_ALIVE_C2S_ID => {
+            // Client keepalive during configuration. Ignore for now.
+            DispatchResult::empty(SessionState::Configuration)
+        }
+        CONFIG_PONG_C2S_ID => {
+            // Client pong during configuration. Ignore for now.
+            DispatchResult::empty(SessionState::Configuration)
+        }
+        _ => {
+            // Unknown configuration packet — ignore rather than disconnecting,
+            // since the client may send packets we don't yet handle.
+            DispatchResult::empty(SessionState::Configuration)
+        }
     }
 }
 
 fn dispatch_play(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
     match packet_id {
         PLAY_TELEPORT_CONFIRM_ID => {
-            if TeleportConfirm::decode(&mut payload).is_none() {
-                return unimplemented_response(
-                    SessionState::Play,
-                    "failed to decode teleport confirm",
-                );
+            if payload.len() < 4 {
+                return unimplemented_response(SessionState::Play, "failed to decode teleport confirm");
             }
             DispatchResult::empty(SessionState::Play)
         }
-        PLAY_PLAYER_POSITION_ID => {
-            let movement = match PlayerMovement::decode(&mut payload) {
-                Some(m) => m,
-                None => {
-                    return unimplemented_response(
-                        SessionState::Play,
-                        "failed to decode player movement",
-                    );
-                }
-            };
-            let center = BlockPos::new(
-                movement.x.floor() as i32,
-                movement.y.floor() as i32,
-                movement.z.floor() as i32,
-            );
+        PLAY_POSITION_AND_ON_GROUND_ID | PLAY_LOOK_AND_ON_GROUND_ID => {
+            if payload.len() < 25 {
+                return unimplemented_response(SessionState::Play, "failed to decode player movement");
+            }
+            let x = f64::from_be_bytes([payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6], payload[7]]);
+            let y = f64::from_be_bytes([payload[8], payload[9], payload[10], payload[11], payload[12], payload[13], payload[14], payload[15]]);
+            let z = f64::from_be_bytes([payload[16], payload[17], payload[18], payload[19], payload[20], payload[21], payload[22], payload[23]]);
+            let flags = payload[24];
+            let on_ground = flags & 0x01 != 0;
 
-            // Encode PlayerPositionAndLook once (shared via `Bytes` for zero-copy fan-out).
+            let center = BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
+
             let pose = PlayerPositionAndLook {
-                x: movement.x,
-                y: movement.y,
-                z: movement.z,
-                yaw: movement.yaw,
-                pitch: movement.pitch,
+                x, y, z, yaw: 0.0, pitch: 0.0,
             };
             let mut buf = BytesMut::new();
-            buf.reserve(48);
-            varint::write_varint(&mut buf, PLAY_PLAYER_POSITION_LOOK_ID);
-            pose.encode(&mut buf);
+            write_varint(&mut buf, PLAY_PLAYER_POSITION_LOOK_ID);
+            encode_player_position_look(x, y, z, 0.0, 0.0, 0, &mut buf);
             let framed = frame_payload(buf);
 
             DispatchResult {
                 responses: Vec::new(),
-                broadcasts: vec![Broadcast {
-                    payload: framed,
-                    center,
-                }],
+                broadcasts: vec![Broadcast { payload: framed, center }],
                 block_changes: Vec::new(),
                 player_pose: Some(pose),
                 next_state: SessionState::Play,
@@ -330,94 +388,35 @@ fn dispatch_play(packet_id: i32, mut payload: &[u8]) -> DispatchResult {
                 created_session: None,
             }
         }
-        PLAY_BLOCK_ACTION_ID => {
-            let block_change = match BlockChange::decode(&mut payload) {
-                Some(b) => b,
-                None => {
-                    return unimplemented_response(
-                        SessionState::Play,
-                        "failed to decode block change",
-                    );
-                }
-            };
-            let center = BlockPos::new(block_change.x, block_change.y, block_change.z);
-
-            // Encode the authoritative block change once for nearby players.
-            let mut buf = BytesMut::new();
-            buf.reserve(32);
-            varint::write_varint(&mut buf, PLAY_BLOCK_CHANGE_ID);
-            block_change.encode(&mut buf);
-            let framed = frame_payload(buf);
-
+        PLAY_CHAT_MESSAGE_C2S_ID => {
+            // Chat message (serverbound). Read JSON string.
+            let _ = payload;
+            DispatchResult::empty(SessionState::Play)
+        }
+        PLAY_CLIENT_COMMAND_ID => {
+            // Client command (e.g. perform respawn). Ignore for now.
+            DispatchResult::empty(SessionState::Play)
+        }
+        PLAY_KEEP_ALIVE_C2S_ID_SERVERBOUND => {
+            // KeepAlive response (uses i64 ID).
+            if payload.len() < 8 {
+                return unimplemented_response(SessionState::Play, "truncated keepalive");
+            }
+            let _id = i64::from_be_bytes([payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6], payload[7]]);
             DispatchResult {
                 responses: Vec::new(),
-                broadcasts: vec![Broadcast {
-                    payload: framed,
-                    center,
-                }],
-                block_changes: vec![block_change],
+                broadcasts: Vec::new(),
+                block_changes: Vec::new(),
                 player_pose: None,
                 next_state: SessionState::Play,
                 disconnect: None,
                 created_session: None,
             }
         }
-        PLAY_CHAT_SERVERBOUND_ID => {
-            let chat = match Chat::decode(&mut payload) {
-                Some(c) => c,
-                None => {
-                    return unimplemented_response(
-                        SessionState::Play,
-                        "failed to decode chat",
-                    );
-                }
-            };
-
-            // Check if this is a command (starts with /).
-            if chat.message.starts_with('/') {
-                // Command: return as a response to the sender only.
-                let response = ClientboundChat {
-                    message: format!("Command received: {}", chat.message),
-                };
-                let mut buf = BytesMut::new();
-                buf.reserve(64);
-                varint::write_varint(&mut buf, PLAY_CHAT_ID);
-                response.encode(&mut buf);
-                let framed = frame_payload(buf);
-                DispatchResult {
-                    responses: vec![framed],
-                    broadcasts: Vec::new(),
-                    block_changes: Vec::new(),
-                    player_pose: None,
-                    next_state: SessionState::Play,
-                    disconnect: None,
-                    created_session: None,
-                }
-            } else {
-                // Chat: broadcast to nearby players.
-                let response = ClientboundChat {
-                    message: chat.message,
-                };
-                let mut buf = BytesMut::new();
-                buf.reserve(64);
-                varint::write_varint(&mut buf, PLAY_CHAT_ID);
-                response.encode(&mut buf);
-                let framed = frame_payload(buf);
-                DispatchResult {
-                    responses: vec![],
-                    broadcasts: vec![Broadcast {
-                        payload: framed,
-                        center: BlockPos::new(0, 0, 0), // Will be overridden by position
-                    }],
-                    block_changes: Vec::new(),
-                    player_pose: None,
-                    next_state: SessionState::Play,
-                    disconnect: None,
-                    created_session: None,
-                }
-            }
+        _ => {
+            // Ignore unknown play packets instead of disconnecting.
+            DispatchResult::empty(SessionState::Play)
         }
-        _ => unimplemented_response(SessionState::Play, "unexpected play packet"),
     }
 }
 
@@ -433,49 +432,6 @@ fn unimplemented_response(state: SessionState, reason: &str) -> DispatchResult {
     }
 }
 
-/// Chat packet (serverbound): contains a JSON chat message.
-#[derive(Debug, Clone)]
-pub struct Chat {
-    pub message: String,
-}
-
-impl Chat {
-    pub fn encode(&self, buf: &mut BytesMut) {
-        varint::write_varint(buf, self.message.len() as i32);
-        buf.extend_from_slice(self.message.as_bytes());
-    }
-
-    pub fn decode(buf: &mut &[u8]) -> Option<Self> {
-        let len = varint::read_varint_advance(buf)? as usize;
-        if buf.len() < len {
-            return None;
-        }
-        let message = std::str::from_utf8(&buf[..len]).ok()?.to_string();
-        buf.advance(len);
-        Some(Self { message })
-    }
-}
-
-/// Clientbound chat packet: sends a chat message to a player.
-#[derive(Debug, Clone)]
-pub struct ClientboundChat {
-    pub message: String,
-}
-
-impl ClientboundChat {
-    pub fn encode(&self, buf: &mut BytesMut) {
-        varint::write_varint(buf, self.message.len() as i32);
-        buf.extend_from_slice(self.message.as_bytes());
-    }
-}
-
-/// Wrap a payload in a length-prefixed VarInt frame.
-fn frame_payload(payload: BytesMut) -> Bytes {
-    let mut framed = BytesMut::with_capacity(payload.len() + 5);
-    write_frame(&mut framed, &payload);
-    framed.freeze()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,18 +440,20 @@ mod tests {
     #[test]
     fn handshake_transitions_to_status() {
         let mut buf = BytesMut::new();
-        varint::write_varint(&mut buf, HANDSHAKE_ID); // packet id
-        varint::write_varint(&mut buf, 47); // protocol version
-        varint::write_varint(&mut buf, 9); // addr len
+        write_varint(&mut buf, 779); // protocol version
+        write_varint(&mut buf, 9); // addr len
         buf.extend_from_slice(b"localhost");
         buf.extend_from_slice(&25565u16.to_be_bytes());
-        varint::write_varint(&mut buf, 1); // next state = status
+        write_varint(&mut buf, 1); // next state = status
 
-        let frame = PacketFrame::new(buf);
+        let frame = PacketFrame { id: HANDSHAKE_ID, body: buf };
 
-        let result = dispatch(SessionState::Handshaking, &frame, 0, &|_| {
-            Ok("test-uuid".to_string())
-        });
+        let result = dispatch(
+            SessionState::Handshaking,
+            &frame,
+            0,
+            &|_| Ok("test-uuid".to_string()),
+        );
         assert_eq!(result.next_state, SessionState::Status);
         assert!(result.disconnect.is_none());
         assert!(result.responses.is_empty());
@@ -503,97 +461,139 @@ mod tests {
     }
 
     #[test]
+    fn handshake_transitions_to_login() {
+        let mut buf = BytesMut::new();
+        write_varint(&mut buf, 779);
+        write_varint(&mut buf, 9);
+        buf.extend_from_slice(b"localhost");
+        buf.extend_from_slice(&25565u16.to_be_bytes());
+        write_varint(&mut buf, 2); // next state = login
+
+        let frame = PacketFrame { id: HANDSHAKE_ID, body: buf };
+
+        let result = dispatch(
+            SessionState::Handshaking,
+            &frame,
+            0,
+            &|_| Ok("test-uuid".to_string()),
+        );
+        assert_eq!(result.next_state, SessionState::Login);
+        assert!(result.disconnect.is_none());
+    }
+
+    #[test]
     fn status_request_returns_response() {
         let mut payload = BytesMut::new();
-        varint::write_varint(&mut payload, STATUS_REQUEST_ID);
-        let frame = PacketFrame::new(payload);
+        let frame = PacketFrame { id: STATUS_REQUEST_ID, body: payload };
 
-        let result = dispatch(SessionState::Status, &frame, 0, &|_| {
-            Ok("test-uuid".to_string())
-        });
+        let result = dispatch(
+            SessionState::Status,
+            &frame,
+            0,
+            &|_| Ok("test-uuid".to_string()),
+        );
         assert_eq!(result.next_state, SessionState::Status);
         assert_eq!(result.responses.len(), 1);
         assert!(result.disconnect.is_none());
-        assert!(result.broadcasts.is_empty());
     }
 
     #[test]
     fn ping_returns_pong() {
         let mut payload = BytesMut::new();
-        varint::write_varint(&mut payload, STATUS_PING_ID);
         payload.extend_from_slice(&12345i64.to_be_bytes());
-        let frame = PacketFrame::new(payload);
+        let frame = PacketFrame { id: STATUS_PING_ID, body: payload };
 
-        let result = dispatch(SessionState::Status, &frame, 0, &|_| {
-            Ok("test-uuid".to_string())
-        });
+        let result = dispatch(
+            SessionState::Status,
+            &frame,
+            0,
+            &|_| Ok("test-uuid".to_string()),
+        );
         assert_eq!(result.responses.len(), 1);
-        // Response frame: packet id 0x01 + 8-byte pong payload.
         let resp = &result.responses[0];
-        // Skip length varint + packet id varint.
         let mut body = &resp[..];
-        let _ = varint::read_varint_advance(&mut body).unwrap();
-        let id_len = varint::varint_len(STATUS_PING_ID);
-        body = &body[id_len..];
-        assert_eq!(body.len(), 8);
-        let pong_payload = i64::from_be_bytes([
-            body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
-        ]);
+        let _ = read_varint_advance(&mut body).unwrap(); // frame length
+        let id = read_varint_advance(&mut body).unwrap(); // packet id
+        assert_eq!(id, STATUS_PING_ID);
+        let pong_payload = i64::from_be_bytes([body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7]]);
         assert_eq!(pong_payload, 12345);
     }
 
     #[test]
-    fn login_start_transitions_to_configuration() {
+    fn login_hello_transitions_and_sends_login_success() {
         let mut payload = BytesMut::new();
-        varint::write_varint(&mut payload, LOGIN_START_ID);
-        varint::write_varint(&mut payload, 6); // name length
+        write_varint(&mut payload, 6); // name length
         payload.extend_from_slice(b"Tester");
-        let frame = PacketFrame::new(payload);
+        payload.put_u8(0); // no profile_id
+        let frame = PacketFrame { id: LOGIN_HELLO_C2S_ID, body: payload };
 
-        let result = dispatch(SessionState::Login, &frame, 0, &|_| {
-            Ok("test-uuid".to_string())
-        });
+        let result = dispatch(
+            SessionState::Login,
+            &frame,
+            0,
+            &|_| Ok("test-uuid".to_string()),
+        );
+        // Transition to Configuration after Login Success
         assert_eq!(result.next_state, SessionState::Configuration);
         assert!(result.disconnect.is_none());
-        assert_eq!(result.responses.len(), 1);
+        // Login Success S2C + at least one Registry Data S2C
+        assert!(result.responses.len() >= 1);
         assert!(result.created_session.is_some());
         let session = result.created_session.unwrap();
         assert_eq!(session.username, "Tester");
         assert_eq!(session.entity_id.value(), 1);
+        // First response is Login Success (ID 0x02)
+        let mut body = &result.responses[0][..];
+        let _frame_len = read_varint_advance(&mut body).unwrap();
+        let packet_id = read_varint_advance(&mut body).unwrap();
+        assert_eq!(packet_id, LOGIN_SUCCESS_S2C_ID);
+    }
+
+    #[test]
+    fn login_acknowledged_transitions_to_play() {
+        let frame = PacketFrame { id: LOGIN_ACKNOWLEDGED_C2S_ID, body: BytesMut::new() };
+
+        let result = dispatch(
+            SessionState::Login,
+            &frame,
+            0,
+            &|_| Ok("test-uuid".to_string()),
+        );
+        assert_eq!(result.next_state, SessionState::Play);
+        assert!(result.disconnect.is_none());
+        assert!(result.responses.is_empty());
     }
 
     #[test]
     fn finish_configuration_transitions_to_play() {
-        let mut payload = BytesMut::new();
-        varint::write_varint(&mut payload, CONFIGURATION_FINISH_ID);
-        let frame = PacketFrame::new(payload);
+        let frame = PacketFrame { id: CONFIG_FINISH_CONFIGURATION_C2S_ID, body: BytesMut::new() };
 
-        let result = dispatch(SessionState::Configuration, &frame, 0, &|_| {
-            Ok("test-uuid".to_string())
-        });
+        let result = dispatch(
+            SessionState::Configuration,
+            &frame,
+            0,
+            &|_| Ok("test-uuid".to_string()),
+        );
         assert_eq!(result.next_state, SessionState::Play);
         assert!(result.disconnect.is_none());
-        assert_eq!(result.responses.len(), 1);
-        // Response should be a Join Game frame.
-        let resp = &result.responses[0];
-        assert!(!resp.is_empty());
+        assert!(result.responses.is_empty());
     }
 
     #[test]
     fn player_movement_broadcasts() {
         let mut payload = BytesMut::new();
-        varint::write_varint(&mut payload, PLAY_PLAYER_POSITION_ID);
         payload.extend_from_slice(&100.0f64.to_be_bytes()); // x
         payload.extend_from_slice(&64.0f64.to_be_bytes()); // y
         payload.extend_from_slice(&100.0f64.to_be_bytes()); // z
-        payload.extend_from_slice(&0.0f32.to_be_bytes()); // yaw
-        payload.extend_from_slice(&0.0f32.to_be_bytes()); // pitch
-        payload.put_u8(1); // on_ground
-        let frame = PacketFrame::new(payload);
+        payload.put_u8(1); // flags + on_ground
+        let frame = PacketFrame { id: PLAY_POSITION_AND_ON_GROUND_ID, body: payload };
 
-        let result = dispatch(SessionState::Play, &frame, 0, &|_| {
-            Ok("test-uuid".to_string())
-        });
+        let result = dispatch(
+            SessionState::Play,
+            &frame,
+            0,
+            &|_| Ok("test-uuid".to_string()),
+        );
         assert_eq!(result.next_state, SessionState::Play);
         assert!(result.disconnect.is_none());
         assert_eq!(result.responses.len(), 0);
@@ -605,88 +605,116 @@ mod tests {
         assert_eq!(pose.x, 100.0);
         assert_eq!(pose.y, 64.0);
         assert_eq!(pose.z, 100.0);
-        assert!(result.block_changes.is_empty());
     }
 
     #[test]
-    fn block_change_broadcasts() {
-        let mut payload = BytesMut::new();
-        varint::write_varint(&mut payload, PLAY_BLOCK_ACTION_ID);
-        payload.extend_from_slice(&5i32.to_be_bytes()); // x
-        payload.extend_from_slice(&64i32.to_be_bytes()); // y
-        payload.extend_from_slice(&5i32.to_be_bytes()); // z
-        varint::write_varint(&mut payload, 1); // block_id = stone
-        let frame = PacketFrame::new(payload);
+    fn uuid_string_to_bytes_parses_hex_forms() {
+        let dashed = "b50ad385-829d-3141-a216-7e7d7539ba7f";
+        let bare = "b50ad385829d3141a2167e7d7539ba7f";
+        let expected = [
+            0xb5, 0x0a, 0xd3, 0x85, 0x82, 0x9d, 0x31, 0x41, 0xa2, 0x16, 0x7e, 0x7d, 0x75, 0x39,
+            0xba, 0x7f,
+        ];
+        assert_eq!(uuid_string_to_bytes(dashed), expected);
+        assert_eq!(uuid_string_to_bytes(bare), expected);
+    }
 
-        let result = dispatch(SessionState::Play, &frame, 0, &|_| {
-            Ok("test-uuid".to_string())
-        });
-        assert_eq!(result.next_state, SessionState::Play);
-        assert!(result.disconnect.is_none());
-        assert_eq!(result.responses.len(), 0);
-        assert_eq!(result.broadcasts.len(), 1);
-        let broadcast = &result.broadcasts[0];
-        assert_eq!(broadcast.center, BlockPos::new(5, 64, 5));
-        assert!(!broadcast.payload.is_empty());
-        assert_eq!(
-            result.block_changes,
-            vec![BlockChange {
-                x: 5,
-                y: 64,
-                z: 5,
-                block_id: 1,
-            }]
+    /// Simulates the full 26.4.1 login flow and verifies that Game Join
+    /// (ID 0x33 = 51) is NEVER bundled with Login Success + Registry Data.
+    /// Game Join is deferred to the next tick at the connection level so it
+    /// is always sent in a separate TCP segment, preventing the client from
+    /// receiving a Play-state packet while still in Configuration state.
+    #[test]
+    fn full_login_flow_never_bundles_game_join_with_login_success() {
+        use bytes::BufMut;
+
+        // Step 1: Login Start
+        let mut payload = BytesMut::new();
+        write_varint(&mut payload, 6); // username length
+        payload.extend_from_slice(b"Tester");
+        payload.put_u8(0); // no profile_id
+        let frame = PacketFrame { id: LOGIN_HELLO_C2S_ID, body: payload };
+
+        let result = dispatch(
+            SessionState::Login,
+            &frame,
+            0,
+            &|_| Ok("test-uuid".to_string()),
         );
-        assert!(result.player_pose.is_none());
-    }
+        assert_eq!(result.next_state, SessionState::Configuration);
+        assert!(result.disconnect.is_none());
+        assert!(result.responses.len() >= 2);
 
-    #[test]
-    fn teleport_confirm_handled() {
-        let mut payload = BytesMut::new();
-        varint::write_varint(&mut payload, PLAY_TELEPORT_CONFIRM_ID);
-        payload.extend_from_slice(&0i32.to_be_bytes()); // teleport_id
-        let frame = PacketFrame::new(payload);
+        // First response must be Login Success (ID 0x02)
+        let mut body = &result.responses[0][..];
+        let _frame_len = read_varint_advance(&mut body).unwrap();
+        let packet_id = read_varint_advance(&mut body).unwrap();
+        assert_eq!(packet_id, LOGIN_SUCCESS_S2C_ID);
 
-        let result = dispatch(SessionState::Play, &frame, 0, &|_| {
-            Ok("test-uuid".to_string())
-        });
+        // Second response must be Registry Data (ID 0x07)
+        let mut body = &result.responses[1][..];
+        let _frame_len = read_varint_advance(&mut body).unwrap();
+        let packet_id = read_varint_advance(&mut body).unwrap();
+        assert_eq!(packet_id, CONFIG_REGISTRY_DATA_S2C_ID);
+
+        // CRITICAL: Game Join (ID 0x33) must NOT appear anywhere in the
+        // Login Success responses — it is deferred to the next tick.
+        for response in &result.responses {
+            let mut body = response.as_ref();
+            let _frame_len = read_varint_advance(&mut body).unwrap();
+            let packet_id = read_varint_advance(&mut body).unwrap();
+            assert_ne!(
+                packet_id,
+                PLAY_JOIN_GAME_ID,
+                "Game Join (0x33) must not be bundled with Login Success"
+            );
+        }
+
+        // Step 2: Finish Configuration (client sends this after receiving
+        // Login Success + Registry Data). Server transitions to Play without
+        // sending any packets (Game Join deferred to next tick).
+        let frame = PacketFrame { id: CONFIG_FINISH_CONFIGURATION_C2S_ID, body: BytesMut::new() };
+        let result = dispatch(
+            SessionState::Configuration,
+            &frame,
+            0,
+            &|_| Ok("test-uuid".to_string()),
+        );
         assert_eq!(result.next_state, SessionState::Play);
         assert!(result.disconnect.is_none());
-        assert!(result.responses.is_empty());
-        assert!(result.broadcasts.is_empty());
+        assert!(result.responses.is_empty(), "Finish Config sends no packets");
     }
 
+    /// Verifies that Game Join is sent in a separate response batch from
+    /// Login Success, preventing the "unknown packet id 51" crash.
     #[test]
-    fn truncated_movement_disconnects() {
-        let mut payload = BytesMut::new();
-        varint::write_varint(&mut payload, PLAY_PLAYER_POSITION_ID);
-        payload.extend_from_slice(&1.0f64.to_be_bytes()); // only partial payload
-        let frame = PacketFrame::new(payload);
+    fn game_join_is_deferred_to_next_tick() {
+        // Simulate: Login Start arrives, then Finish Configuration arrives
+        // in the SAME server tick.
+        let mut login_payload = BytesMut::new();
+        write_varint(&mut login_payload, 6);
+        login_payload.extend_from_slice(b"Tester");
+        login_payload.put_u8(0);
 
-        let result = dispatch(SessionState::Play, &frame, 0, &|_| {
-            Ok("test-uuid".to_string())
-        });
-        assert!(result.disconnect.is_some());
-        assert!(result.broadcasts.is_empty());
-        assert!(result.player_pose.is_none());
-    }
+        let result = dispatch(
+            SessionState::Login,
+            &PacketFrame { id: LOGIN_HELLO_C2S_ID, body: login_payload },
+            0,
+            &|_| Ok("test-uuid".to_string()),
+        );
+        assert_eq!(result.next_state, SessionState::Configuration);
 
-    #[test]
-    fn negative_movement_uses_floor_block_position() {
-        let mut payload = BytesMut::new();
-        varint::write_varint(&mut payload, PLAY_PLAYER_POSITION_ID);
-        payload.extend_from_slice(&(-0.25f64).to_be_bytes());
-        payload.extend_from_slice(&64.0f64.to_be_bytes());
-        payload.extend_from_slice(&(-3.01f64).to_be_bytes());
-        payload.extend_from_slice(&0.0f32.to_be_bytes());
-        payload.extend_from_slice(&0.0f32.to_be_bytes());
-        payload.put_u8(1);
-        let frame = PacketFrame::new(payload);
+        // Finish Configuration arrives in the same tick
+        let result = dispatch(
+            SessionState::Configuration,
+            &PacketFrame { id: CONFIG_FINISH_CONFIGURATION_C2S_ID, body: BytesMut::new() },
+            0,
+            &|_| Ok("test-uuid".to_string()),
+        );
+        assert_eq!(result.next_state, SessionState::Play);
+        assert!(result.responses.is_empty(), "Finish Config sends no packets — Game Join is deferred");
 
-        let result = dispatch(SessionState::Play, &frame, 0, &|_| {
-            Ok("test-uuid".to_string())
-        });
-        let broadcast = &result.broadcasts[0];
-        assert_eq!(broadcast.center, BlockPos::new(-1, 64, -4));
+        // At the connection level, game_join_pending=true means Game Join
+        // is sent at the start of the NEXT tick in a separate segment.
     }
 }

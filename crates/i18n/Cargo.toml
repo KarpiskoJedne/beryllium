@@ -1,0 +1,14 @@
+[package]
+name = "beryllium-i18n"
+version = "0.1.0"
+edition = "2024"
+description = "Locale loader (data/lang/<locale>), fallback to en_us, placeholder/key validation"
+license = "AGPL-3.0"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rustc-hash = { workspace = true }
+
+[dev-dependencies]

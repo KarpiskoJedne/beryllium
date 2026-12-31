@@ -8,7 +8,10 @@
 
 use crate::combat::{DamageEvent, DamageSource};
 use crate::moderation;
+use crate::modules::core::ModuleTickContext;
+use crate::modules::{ModuleRegistry, ModuleSettings, ServerContext};
 use crate::systems::{PhysicsResult, run_systems};
+use crate::tick::encode_destroy_entities;
 use crate::world::SPAWN_REGION;
 use beryllium_core::profiler::{
     ProfileSummary, Profiler, TickSnapshot, thread_allocated_bytes, thread_allocated_since,
@@ -17,8 +20,8 @@ use beryllium_core::queue::BoundedQueue;
 use beryllium_core::region::REGION_SIZE_CHUNKS;
 use beryllium_core::{BlockPos, EntityId, Region};
 use beryllium_entity::{
-    EntityFlags, EntityPool, EntitySoA, EntityType, MobSpawnManager,
-    PathRequest, PathResult, PathfindingWorkerPool,
+    EntityFlags, EntityPool, EntitySoA, EntityType, MobSpawnManager, PathRequest, PathResult,
+    PathfindingWorkerPool,
 };
 use beryllium_protocol::packets::BlockChange;
 use beryllium_storage::{LoadedChunk, StorageError, StorageHandle};
@@ -112,6 +115,7 @@ pub enum RegionMessage {
     PlayerEntered {
         entity_id: EntityId,
         position: [f64; 3],
+        uuid: [u8; 16],
     },
     PlayerMoved {
         entity_id: EntityId,
@@ -170,6 +174,8 @@ pub enum RegionEvent {
     },
     EntitySpawned {
         entity_id: EntityId,
+        uuid: [u8; 16],
+        position: [f64; 3],
     },
     EntitySnapshot {
         entity_id: EntityId,
@@ -190,10 +196,7 @@ pub enum RegionEvent {
         waypoints: usize,
     },
     /// The region thread handed this chunk snapshot to a storage worker.
-    ChunkSaveQueued {
-        chunk_x: i32,
-        chunk_z: i32,
-    },
+    ChunkSaveQueued { chunk_x: i32, chunk_z: i32 },
 }
 
 /// Lock-free per-region metrics updated by the owning simulation thread.
@@ -438,7 +441,13 @@ impl RegionCluster {
     where
         I: IntoIterator<Item = Region>,
     {
-        Self::spawn_internal(regions, config, None)
+        Self::spawn_internal(
+            regions,
+            config,
+            None,
+            &HashMap::new(),
+            &ServerContext::default(),
+        )
     }
 
     /// Spawn one simulation thread per region with asynchronous chunk
@@ -451,13 +460,47 @@ impl RegionCluster {
     where
         I: IntoIterator<Item = Region>,
     {
-        Self::spawn_internal(regions, config, Some(storage))
+        Self::spawn_internal(
+            regions,
+            config,
+            Some(storage),
+            &HashMap::new(),
+            &ServerContext::default(),
+        )
     }
 
-    fn spawn_internal<I>(regions: I, config: RegionConfig, storage: Option<StorageHandle>) -> Self
+    /// Spawn one simulation thread per region with module lifecycle wired.
+    ///
+    /// `overrides` are runtime env/module overrides applied via
+    /// `modules::config::load_env_overrides()`. `ctx` is the server context
+    /// passed to `on_startup` for each module. Each region gets its own
+    /// `ModuleRegistry` built from the same overrides, so modules are
+    /// instantiated once per region.
+    pub fn spawn_with_context<I>(
+        regions: I,
+        config: RegionConfig,
+        storage: Option<StorageHandle>,
+        overrides: &HashMap<String, ModuleSettings>,
+        ctx: &ServerContext,
+    ) -> Self
     where
         I: IntoIterator<Item = Region>,
     {
+        Self::spawn_internal(regions, config, storage, overrides, ctx)
+    }
+
+    fn spawn_internal<I>(
+        regions: I,
+        config: RegionConfig,
+        storage: Option<StorageHandle>,
+        overrides: &HashMap<String, ModuleSettings>,
+        ctx: &ServerContext,
+    ) -> Self
+    where
+        I: IntoIterator<Item = Region>,
+    {
+        use crate::modules::catalog::build_region_modules;
+
         let mut unique = Vec::new();
         for region in regions {
             if !unique.contains(&region) {
@@ -496,6 +539,9 @@ impl RegionCluster {
             let ai_results = Arc::new(BoundedQueue::with_capacity(config.queue_capacity));
             let metrics = Arc::new(RegionMetrics::new());
 
+            // Build a per-region module registry from the shared overrides.
+            let module_registry = build_region_modules(overrides, ctx);
+
             let entity_id_base = 1_000_000u64 + ((index as u64) << 32);
             let initial_chunk = if region == SPAWN_REGION {
                 initial_spawn_chunk.take()
@@ -513,6 +559,7 @@ impl RegionCluster {
                 entity_id_base,
                 initial_chunk,
                 storage.clone(),
+                module_registry,
             );
 
             let stop = Arc::clone(&shutdown);
@@ -776,6 +823,9 @@ pub(crate) struct RegionShard {
     ticks_since_spawn: u64,
     /// Per-entity health tracking (in HP, 20.0 = full).
     entity_health: HashMap<EntityId, f64>,
+    /// Module registry: all gameplay modules for this region, ticked each
+    /// simulation tick.
+    modules: ModuleRegistry,
 }
 
 impl RegionShard {
@@ -791,6 +841,7 @@ impl RegionShard {
         entity_id_base: u64,
         initial_chunk: Option<Chunk>,
         storage: Option<StorageHandle>,
+        modules: ModuleRegistry,
     ) -> Self {
         let mut world = RegionWorld::new(region);
         if region == SPAWN_REGION
@@ -846,6 +897,7 @@ impl RegionShard {
             spawn_tick_interval: 20, // ~1 second at 20 TPS
             ticks_since_spawn: 0,
             entity_health: HashMap::new(),
+            modules,
         }
     }
 
@@ -888,6 +940,23 @@ impl RegionShard {
         run_systems(self, &mut physics_result);
         let systems_nanos = systems_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let entity_nanos = entity_nanos.saturating_add(systems_nanos);
+
+        // Module lifecycle: tick all enabled modules with world-aware context.
+        // Disjoint field borrows: self.modules is borrowed mutably for the
+        // registry, while ctx borrows self.world and self.entities mutably.
+        let module_started = Instant::now();
+        {
+            let mut ctx = ModuleTickContext {
+                region: self.region,
+                world: &mut self.world,
+                entities: &mut self.entities,
+                dt: self.tick_dt,
+                tick: self.tick,
+            };
+            self.modules.tick_region_all(&mut ctx);
+        }
+        let module_nanos = module_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let entity_nanos = entity_nanos.saturating_add(module_nanos);
 
         // Mob spawning: attempt to spawn mobs in dark loaded chunks.
         self.ticks_since_spawn = self.ticks_since_spawn.saturating_add(1);
@@ -1099,12 +1168,10 @@ impl RegionShard {
                 } else {
                     // Capture old block ID for item drops on break.
                     let old_block_id = self.world.block_at(change.x, change.y, change.z);
-                    if self.world.apply_block_change(
-                        change.x,
-                        change.y,
-                        change.z,
-                        change.block_id,
-                    ) {
+                    if self
+                        .world
+                        .apply_block_change(change.x, change.y, change.z, change.block_id)
+                    {
                         // Item drop: when breaking a block (new id == 0, old id != 0),
                         // spawn an item entity at the block position.
                         if change.block_id == 0
@@ -1122,11 +1189,14 @@ impl RegionShard {
                                 drop_position,
                                 [0.0; 3],
                                 EntityFlags::NONE,
-                            )
-                                && self
-                                    .outbox
-                                    .try_push(RegionEvent::EntitySpawned { entity_id })
-                                    .is_err()
+                            ) && self
+                                .outbox
+                                .try_push(RegionEvent::EntitySpawned {
+                                    entity_id,
+                                    uuid: [0u8; 16],
+                                    position: drop_position,
+                                })
+                                .is_err()
                             {
                                 debug!(
                                     region = %self.region,
@@ -1147,12 +1217,18 @@ impl RegionShard {
                         {
                             debug!(region = %self.region, "region outbox full; dropping broadcast");
                         }
+
+                        // Persist the modified chunk to background storage.
+                        let chunk_x = change.x.div_euclid(16);
+                        let chunk_z = change.z.div_euclid(16);
+                        self.world.mark_dirty(chunk_x, chunk_z);
                     }
                 }
             }
             RegionMessage::PlayerEntered {
                 entity_id,
                 position,
+                uuid,
             } => {
                 // Anti-cheat: reject impossible positions on join.
                 if let Some(event) = self
@@ -1172,19 +1248,28 @@ impl RegionShard {
                         self.world.load_flat_chunk(0, 0, 64, 1);
                         self.world.mark_dirty(0, 0);
                     }
-                    if let Some(slot) = self.entities.slot_of(entity_id) {
+                    let spawned = if let Some(slot) = self.entities.slot_of(entity_id) {
                         self.entities.set_position(slot, position);
-                    } else if self
-                        .entities
-                        .spawn(
+                        true
+                    } else {
+                        self.entities
+                            .spawn(
+                                entity_id,
+                                EntityType::Player,
+                                position,
+                                [0.0; 3],
+                                EntityFlags::NONE,
+                            )
+                            .is_some()
+                    };
+                    if spawned {
+                        // Tell nearby players about the new entity.
+                        let _ = self.outbox.try_push(RegionEvent::EntitySpawned {
                             entity_id,
-                            EntityType::Player,
+                            uuid,
                             position,
-                            [0.0; 3],
-                            EntityFlags::NONE,
-                        )
-                        .is_none()
-                    {
+                        });
+                    } else {
                         warn!(
                             region = %self.region,
                             entity_id = entity_id.value(),
@@ -1234,6 +1319,17 @@ impl RegionShard {
             }
             RegionMessage::PlayerLeft { entity_id } => {
                 let _ = self.entities.despawn_by_id(entity_id);
+                // Tell nearby clients to destroy the entity.
+                let id = entity_id.value() as i32;
+                let pos = self
+                    .entities
+                    .position_at(self.entities.slot_of(entity_id).unwrap_or(0))
+                    .unwrap_or([0.0, 64.0, 0.0]);
+                let _ = self.outbox.try_push(RegionEvent::Broadcast {
+                    payload: encode_destroy_entities(&[id]),
+                    center: BlockPos::new(pos[0] as i32, pos[1] as i32, pos[2] as i32),
+                    source_id: entity_id.value(),
+                });
             }
             RegionMessage::SpawnEntity {
                 kind,
@@ -1256,7 +1352,11 @@ impl RegionShard {
                 {
                     if self
                         .outbox
-                        .try_push(RegionEvent::EntitySpawned { entity_id })
+                        .try_push(RegionEvent::EntitySpawned {
+                            entity_id,
+                            uuid: [0u8; 16],
+                            position,
+                        })
                         .is_err()
                     {
                         debug!(region = %self.region, "region outbox full; spawn event lost");
@@ -1587,14 +1687,14 @@ impl RegionShard {
 
             // Find surface block (highest non-air block).
             let mut surface_y = None;
-                for y in (0..CHUNK_HEIGHT).rev() {
-                    if let Some(block_id) = self.world.block_at(x, y, z)
-                        && block_id != 0
-                    {
-                        surface_y = Some(y);
-                        break;
-                    }
+            for y in (0..CHUNK_HEIGHT).rev() {
+                if let Some(block_id) = self.world.block_at(x, y, z)
+                    && block_id != 0
+                {
+                    surface_y = Some(y);
+                    break;
                 }
+            }
 
             let Some(surface_y) = surface_y else {
                 continue;
@@ -1624,7 +1724,10 @@ impl RegionShard {
                 continue;
             };
 
-            if !self.spawn_manager.can_spawn(self.region.x, self.region.z, kind) {
+            if !self
+                .spawn_manager
+                .can_spawn(self.region.x, self.region.z, kind)
+            {
                 self.metrics.record_mob_spawn_rejected();
                 continue;
             }
@@ -1642,7 +1745,11 @@ impl RegionShard {
                     .register_spawn(self.region.x, self.region.z, kind);
                 if self
                     .outbox
-                    .try_push(RegionEvent::EntitySpawned { entity_id })
+                    .try_push(RegionEvent::EntitySpawned {
+                        entity_id,
+                        uuid: [0u8; 16],
+                        position,
+                    })
                     .is_err()
                 {
                     debug!(region = %self.region, "region outbox full; spawn event lost");
@@ -1670,8 +1777,7 @@ impl RegionShard {
         let mut damage_events = Vec::new();
 
         for p_slot in 0..self.entities.len() {
-            if !self.entities.is_active(p_slot)
-                || self.entities.types[p_slot] != EntityType::Player
+            if !self.entities.is_active(p_slot) || self.entities.types[p_slot] != EntityType::Player
             {
                 continue;
             }
@@ -1825,6 +1931,7 @@ mod tests {
         let ai_requests = PathfindingWorkerPool::new(1, 256);
         let ai_results = Arc::new(BoundedQueue::with_capacity(2048));
         let metrics = Arc::new(RegionMetrics::new());
+        let modules = ModuleRegistry::new();
 
         RegionShard::new(
             region,
@@ -1837,6 +1944,7 @@ mod tests {
             1,
             None,
             None,
+            modules,
         )
     }
 
@@ -1856,7 +1964,10 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(shard.entities.count_type(EntityType::Mob), shard.mob_spawn_cap);
+        assert_eq!(
+            shard.entities.count_type(EntityType::Mob),
+            shard.mob_spawn_cap
+        );
 
         // Spawning should be blocked at cap
         let initial_count = shard.entities.count_type(EntityType::Mob);
@@ -1897,9 +2008,11 @@ mod tests {
         for _ in 0..5 {
             shard.combat_tick();
         }
-        assert!(!shard
-            .entities
-            .is_active(shard.entities.slot_of(mob_id).unwrap_or(usize::MAX)));
+        assert!(
+            !shard
+                .entities
+                .is_active(shard.entities.slot_of(mob_id).unwrap_or(usize::MAX))
+        );
     }
 
     #[test]

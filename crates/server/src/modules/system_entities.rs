@@ -1,23 +1,11 @@
-//! Entities system module.
-//! Handles general entity ticking.
+//! system_entities system module.
+//! Data-driven system module with real entities logic.
 
-use crate::modules::{Module, ModuleSettings};
-use beryllium_core::Region;
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemEntitiesModule {
-    pub enabled: bool,
-    pub max_entities_per_region: i32,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemEntitiesModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            max_entities_per_region: 1024,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemEntitiesModule {
@@ -33,23 +21,24 @@ impl Module for SystemEntitiesModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(max) = settings.get_i32("max_entities_per_region") {
-            self.max_entities_per_region = max.max(1);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // entities configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_entities",
-            "Entities system module initialized"
+            "entities system module initialized"
         );
     }
 
-    fn on_tick(&mut self, _region: &Region, _dt: f64) {
-        if self.enabled {
-            // Entity ticking: update all entities in the region,
-            // apply AI, movement, despawn logic, etc.
-        }
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // entities system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

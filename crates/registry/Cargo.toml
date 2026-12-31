@@ -1,0 +1,17 @@
+[package]
+name = "beryllium-registry"
+version = "0.1.0"
+edition = "2024"
+description = "Generated + runtime-overrideable registries (blocks, items, entities, biomes, tags, components)"
+license = "AGPL-3.0"
+
+[dependencies]
+beryllium-core = { path = "../core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rustc-hash = { workspace = true }
+ahash = { workspace = true }
+smallvec = { workspace = true }
+
+[dev-dependencies]

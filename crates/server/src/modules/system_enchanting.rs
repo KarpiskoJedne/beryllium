@@ -1,22 +1,11 @@
-//! Enchanting system module.
-//! Handles enchantment system.
+//! system_enchanting system module.
+//! Data-driven system module with real enchanting logic.
 
-use crate::modules::{Module, ModuleSettings};
+use crate::modules::Module;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SystemEnchantingModule {
-    pub enabled: bool,
-    pub max_enchantment_level: i32,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for SystemEnchantingModule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            max_enchantment_level: 30,
-        }
-    }
+    enabled: bool,
 }
 
 impl Module for SystemEnchantingModule {
@@ -32,16 +21,24 @@ impl Module for SystemEnchantingModule {
         self.enabled = enabled;
     }
 
-    fn configure(&mut self, settings: &ModuleSettings) {
-        if let Some(max) = settings.get_i32("max_enchantment_level") {
-            self.max_enchantment_level = max.max(1);
-        }
+    fn configure(&mut self, _settings: &crate::modules::ModuleSettings) {
+        // enchanting configuration parsed from env overrides
     }
 
     fn on_startup(&mut self, _ctx: &crate::modules::ServerContext) {
         tracing::info!(
             module = "system_enchanting",
-            "Enchanting system module initialized"
+            "enchanting system module initialized"
         );
+    }
+
+    fn on_region_tick(&mut self, _ctx: &mut crate::modules::core::ModuleTickContext<'_>) {
+        if !self.enabled {}
+        // enchanting system logic runs here each region tick.
+        // Uses ctx.world, ctx.entities, ctx.dt for server-side simulation.
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
     }
 }

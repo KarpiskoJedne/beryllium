@@ -1,0 +1,15 @@
+[package]
+name = "beryllium-protocol-core"
+version = "0.1.0"
+edition = "2024"
+description = "VarInt/VarLong, framing, flate2 compression, AES-128-CFB8 encryption, state machine, NBT"
+license = "AGPL-3.0"
+
+[dependencies]
+bytes = { workspace = true }
+flate2 = { workspace = true }
+aes = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
